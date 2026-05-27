@@ -1,11 +1,11 @@
 # config/calibration.yaml
 
 charuco:
-  squares_x: 7
-  squares_y: 11
+  squares_x: 11
+  squares_y: 7
   square_length_m: 0.06
   marker_length_m: 0.045
-  dictionary: DICT_5X5_100  # TODO: confirm exact dictionary count
+  dictionary: DICT_5X5_50
   board_frame: charuco_board_cv
 
 focus:

@@ -1,4 +1,4 @@
-"""Launch the the_calibrator GUI."""
+"""Launch the focus/FOV GUI."""
 
 from launch import LaunchDescription
 from launch.actions import DeclareLaunchArgument
@@ -15,7 +15,7 @@ def generate_launch_description():
         Node(
             package='the_calibrator',
             executable='calibrator_gui',
-            name='the_calibrator',
+            name='the_calibrator_focus',
             output='screen',
             arguments=[
                 '--sensors-config', LaunchConfiguration('sensors_config'),

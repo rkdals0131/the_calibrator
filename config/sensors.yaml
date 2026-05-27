@@ -13,13 +13,13 @@ images:
 
   v4l2:
     left:
-      device: /dev/video0
+      device: /dev/video4
       width: 800
       height: 600
       fps: 60
       fourcc: MJPG
     right:
-      device: /dev/video1
+      device: /dev/video2
       width: 800
       height: 600
       fps: 60

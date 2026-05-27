@@ -17,10 +17,9 @@
 작업별 도구로 분리하고, GUI는 렌즈 세팅과 FOV simulator만 제공합니다.
 
 ```text
-ros2 launch the_calibrator calibrator_gui.launch.py
-ros2 run the_calibrator live_focus_fov
-ros2 run the_calibrator intrinsic_calibrator --camera left
-ros2 run the_calibrator extrinsic_calibrator --camera left
+ros2 launch the_calibrator focus.launch.py
+ros2 launch the_calibrator intrinsic.launch.py camera:=left
+ros2 launch the_calibrator extrinsic.launch.py camera:=left
 ```
 
 내부 구조:
@@ -68,7 +67,9 @@ the_calibrator/
 ├── resource/
 │   └── the_calibrator
 ├── launch/
-│   └── calibrator_gui.launch.py
+│   ├── focus.launch.py
+│   ├── intrinsic.launch.py
+│   └── extrinsic.launch.py
 ├── config/
 │   ├── sensors.yaml
 │   ├── calibration.yaml

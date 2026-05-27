@@ -4,7 +4,7 @@
 
 - [x] Create `the_calibrator` ament_python package
 - [x] Add `package.xml`, `setup.py`, `setup.cfg`, `resource/the_calibrator`
-- [x] Add `launch/calibrator_gui.launch.py`
+- [x] Add focus, intrinsic, and extrinsic launch files
 - [x] Add config loader
 - [x] Add three config files: `sensors.yaml`, `calibration.yaml`, `vehicle_view.yaml`
 - [x] Add docs folder
@@ -126,8 +126,8 @@
 - `colcon build --symlink-install --packages-select the_calibrator` completed successfully.
 - `colcon test --packages-select the_calibrator` completed with 20 tests, 0 errors, 0 failures, 3 skipped.
 - Additional system ament flake8/pep257 check completed with 2 passed.
-- `ros2 launch the_calibrator calibrator_gui.launch.py --show-args` resolves launch arguments.
-- `QT_QPA_PLATFORM=offscreen ros2 run the_calibrator calibrator_gui` runs for a 5s smoke window without traceback.
+- `ros2 launch the_calibrator focus.launch.py --show-args` resolves launch arguments.
+- `QT_QPA_PLATFORM=offscreen ros2 launch the_calibrator focus.launch.py` runs for a 5s smoke window without traceback.
 - Raw and compressed image topic paths, PointCloud2 sync, snapshot reload, extrinsic solve, and projection topic publishing are covered by synthetic tests.
 - Live ROS graph check received synchronized `/left/image_raw`, `/right/image_raw`, and `/ouster/points`: left/right `(600, 800, 3)` `rgb8`, cloud `os_lidar`.
 - Live compressed transport check received synchronized `/left/image_raw/compressed`, `/right/image_raw/compressed`, and `/ouster/points`: left/right `(600, 800, 3)` `compressed`, cloud `os_lidar`.

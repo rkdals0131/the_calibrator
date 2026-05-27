@@ -69,12 +69,9 @@ source /opt/ros/humble/setup.bash
 colcon build --symlink-install --packages-select the_calibrator
 source install/setup.bash
 
-ros2 launch the_calibrator calibrator_gui.launch.py
-
-# 또는 작업별 실행
-ros2 run the_calibrator live_focus_fov
-ros2 run the_calibrator intrinsic_calibrator --camera left
-ros2 run the_calibrator extrinsic_calibrator --camera left
+ros2 launch the_calibrator focus.launch.py
+ros2 launch the_calibrator intrinsic.launch.py camera:=left
+ros2 launch the_calibrator extrinsic.launch.py camera:=left
 ```
 
 launch는 기본적으로 세 개 config를 읽습니다.
@@ -126,12 +123,12 @@ GUI는 이제 두 탭만 제공합니다.
 사용 예:
 
 ```bash
-ros2 run the_calibrator intrinsic_calibrator --camera left
-ros2 run the_calibrator intrinsic_calibrator --camera right
-ros2 run the_calibrator intrinsic_calibrator --camera left --device /dev/video4
+ros2 launch the_calibrator intrinsic.launch.py camera:=left
+ros2 launch the_calibrator intrinsic.launch.py camera:=right
+ros2 launch the_calibrator intrinsic.launch.py camera:=left device:=/dev/video4
 ```
 
-ROS image topic으로 강제로 실행하려면 `--source ros`를 붙입니다.
+ROS image topic으로 강제로 실행하려면 `source:=ros`를 붙입니다.
 
 단축키:
 
@@ -186,7 +183,7 @@ LiDAR picker:
 이미 만들어 둔 correspondence YAML만 다시 풀고 싶으면:
 
 ```bash
-ros2 run the_calibrator extrinsic_calibrator --camera left --solve-only
+ros2 launch the_calibrator extrinsic.launch.py camera:=left solve_only:=true
 ```
 
 ### 5. `fov_simulator`

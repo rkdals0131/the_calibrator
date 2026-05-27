@@ -96,7 +96,7 @@ Exact dictionary count: DICT_5X5_50 / 100 / 250 / 1000
 
 ### R7. Intrinsic calibration
 
-- Separate OpenCV-window tool launched with `ros2 run the_calibrator intrinsic_calibrator`.
+- Separate OpenCV-window tool launched with `ros2 launch the_calibrator intrinsic.launch.py`.
 - Default input is direct V4L2/OpenCV capture from `images.v4l2.<camera>`.
 - ROS image topic input remains available with `--source ros`.
 - Primary output: pinhole + plumb_bob.
@@ -110,7 +110,7 @@ Exact dictionary count: DICT_5X5_50 / 100 / 250 / 1000
 ### R8. Snapshot storage
 
 - No GUI snapshot tab.
-- Synchronized sample capture is part of `ros2 run the_calibrator extrinsic_calibrator`.
+- Synchronized sample capture is part of `ros2 launch the_calibrator extrinsic.launch.py`.
 - Store synchronized left image, right image, and LiDAR cloud.
 - Use approximate time synchronization.
 - Store images as PNG by default.
@@ -166,7 +166,7 @@ Exact dictionary count: DICT_5X5_50 / 100 / 250 / 1000
 
 A build is considered usable when:
 
-- `ros2 launch the_calibrator calibrator_gui.launch.py` opens the GUI.
+- `ros2 launch the_calibrator focus.launch.py` opens the GUI.
 - Left and right live images are displayed without RGB/BGR inversion.
 - `/ouster/points` is received and a cloud summary is shown.
 - Focus score increases/decreases sensibly as the focus ring is swept.
