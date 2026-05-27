@@ -109,7 +109,7 @@ Exact dictionary count: DICT_5X5_50 / 100 / 250 / 1000
 ### R8. Snapshot storage
 
 - No GUI snapshot tab.
-- Provide `ros2 run the_calibrator capture_sample` for synchronized sample capture.
+- Synchronized sample capture is part of `ros2 run the_calibrator extrinsic_calibrator`.
 - Store synchronized left image, right image, and LiDAR cloud.
 - Use approximate time synchronization.
 - Store images as PNG by default.
@@ -119,13 +119,14 @@ Exact dictionary count: DICT_5X5_50 / 100 / 250 / 1000
 
 ### R9. Extrinsic calibration
 
-- Separate OpenCV/Open3D point picking and solve tools.
+- One interactive OpenCV/Open3D tool handles live image preview, sample capture, point picking, YAML append, and solve.
 - Manual 2D image point ↔ 3D LiDAR point correspondence.
 - Minimum 6 pairs, recommend 10+.
 - Allow ChArUco points and arbitrary environmental points.
 - Use Open3D for point cloud picker.
 - Single point selection, no cluster average in MVP.
-- Support image-point undo.
+- Support image-point undo/redo, wheel zoom, and drag pan.
+- Save each captured sample's correspondences immediately under one YAML.
 - Show point numbers clearly.
 - Save correspondences.
 - Save primary transform from LiDAR frame to camera optical frame.

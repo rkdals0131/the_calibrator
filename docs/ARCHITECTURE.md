@@ -20,8 +20,6 @@
 ros2 launch the_calibrator calibrator_gui.launch.py
 ros2 run the_calibrator live_focus_fov
 ros2 run the_calibrator intrinsic_calibrator --camera left
-ros2 run the_calibrator capture_sample
-ros2 run the_calibrator extract_correspondences --camera left
 ros2 run the_calibrator extrinsic_calibrator --camera left
 ```
 
@@ -35,7 +33,7 @@ Tool entry points
 ├── ROS Bridge Worker
 │   ├── Image subscribers: raw or compressed
 │   ├── PointCloud2 subscriber
-│   └── Approximate synchronizer for capture_sample
+│   └── Approximate synchronizer for extrinsic capture
 │
 ├── Calibration Core
 │   ├── ChArUco detector
@@ -121,8 +119,6 @@ the_calibrator/
 │   │   ├── live_focus_fov.py
 │   │   ├── fov_simulator.py
 │   │   ├── intrinsic_calibrator.py
-│   │   ├── capture_sample.py
-│   │   ├── extract_correspondences.py
 │   │   └── extrinsic_calibrator.py
 │   ├── video/
 │   │   └── v4l2_capture.py

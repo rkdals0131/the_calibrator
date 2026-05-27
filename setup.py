@@ -33,8 +33,6 @@ setup(
             'live_focus_fov = the_calibrator.tools.live_focus_fov:main',
             'fov_simulator = the_calibrator.tools.fov_simulator:main',
             'intrinsic_calibrator = the_calibrator.tools.intrinsic_calibrator:main',
-            'capture_sample = the_calibrator.tools.capture_sample:main',
-            'extract_correspondences = the_calibrator.tools.extract_correspondences:main',
             'extrinsic_calibrator = the_calibrator.tools.extrinsic_calibrator:main',
         ],
     },

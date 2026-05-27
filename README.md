@@ -74,8 +74,6 @@ ros2 launch the_calibrator calibrator_gui.launch.py
 # 또는 작업별 실행
 ros2 run the_calibrator live_focus_fov
 ros2 run the_calibrator intrinsic_calibrator --camera left
-ros2 run the_calibrator capture_sample
-ros2 run the_calibrator extract_correspondences --camera left
 ros2 run the_calibrator extrinsic_calibrator --camera left
 ```
 
@@ -137,45 +135,56 @@ ros2 run the_calibrator intrinsic_calibrator --camera left
 - `s`: 계산 후 YAML 저장
 - `q`/`esc`: 종료
 
-### 4. `capture_sample`
+### 4. `extrinsic_calibrator`
 
-목적: extrinsic calibration에 쓸 좌/우 이미지와 LiDAR cloud를 동기화하여 저장합니다. 기존 Snapshot 탭을 대체하는 CLI입니다.
+목적: extrinsic calibration을 한 도구 안에서 진행합니다.
 
-저장 포맷:
+흐름:
 
-- image: `.png` 기본, `.jpg` 선택 가능
-- point cloud: `.pcd`
-- metadata/index: `.yaml`
+1. 선택한 카메라의 live image를 OpenCV 창에 표시합니다.
+2. `space`/`c`를 누르면 좌/우 이미지와 LiDAR cloud의 동기화 sample을 저장합니다.
+3. 캡처 직후 같은 이미지에서 pixel point를 찍습니다.
+4. 이어서 Open3D 창에서 같은 순서로 LiDAR point를 찍습니다.
+5. 대응쌍은 같은 correspondence YAML 아래에 바로 누적 저장됩니다.
+6. 충분히 모이면 live 창에서 `s`를 눌러 현재 YAML로 solvePnP를 실행합니다.
 
-### 5. `extract_correspondences`
+Live 창 단축키:
 
-목적: 이미지 2D 점과 LiDAR 3D 점을 클릭하여 correspondence YAML을 만듭니다.
+- `space`/`c`: synchronized sample 캡처 후 2D/3D point picking 시작
+- `s`: 현재 correspondence YAML로 extrinsic 계산 및 저장
+- `q`/`esc`: 종료
 
-이미지 picker:
+Image picker:
 
-- OpenCV 창
-- 좌클릭으로 point 추가
-- `u`로 undo
-- `q`/`esc`로 완료
-- point number 표시
+- 좌클릭: pixel point 추가
+- wheel: zoom
+- 우클릭/중클릭 drag: pan
+- `u`: undo
+- `r`: redo
+- `q`/`esc`: 완료
 
 LiDAR picker:
 
 - Open3D `VisualizerWithEditing`
-- shift + left click으로 point 선택
-- `q`/`esc`로 완료
-
-### 6. `extrinsic_calibrator`
-
-목적: correspondence YAML과 intrinsic YAML을 읽고 `solvePnP`로 `T_camera_optical_from_lidar`를 계산합니다.
+- shift + left click: point 선택
+- shift + right click: 마지막 선택 취소
+- `q`/`esc`: 완료
 
 출력:
 
+- sample PNG/PCD/YAML metadata
+- 누적 correspondence YAML
 - `T_camera_optical_from_lidar`
 - legacy 호환 `extrinsic_matrix`
 - mean/max reprojection error
 
-### 7. `fov_simulator`
+이미 만들어 둔 correspondence YAML만 다시 풀고 싶으면:
+
+```bash
+ros2 run the_calibrator extrinsic_calibrator --camera left --solve-only
+```
+
+### 5. `fov_simulator`
 
 목적: 카메라 화각, 카메라 사이각, 차선폭, 30m 전방 신호등 스케일을 직관적으로 확인합니다.
 
@@ -288,16 +297,19 @@ outputs/
 - RMS/count/coverage heatmap 저장
 - camera_info 호환 YAML 저장
 
-### Phase 4. CLI sample storage
+### Phase 4. Integrated sample storage
 
-- 좌/우 image + cloud synchronized capture
+- `extrinsic_calibrator` 안에서 좌/우 image + cloud synchronized capture
 - flat timestamp file 저장
 - PCD/YAML index 저장
 
-### Phase 5. CLI extrinsic calibration
+### Phase 5. Integrated extrinsic calibration
 
-- OpenCV image picker
+- live image preview
+- capture-to-pick workflow
+- OpenCV image picker with zoom/pan/undo/redo
 - Open3D point picker
+- correspondence YAML append
 - solvePnP 기반 extrinsic 계산
 - YAML 저장
 
