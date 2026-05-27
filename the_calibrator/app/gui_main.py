@@ -4,10 +4,12 @@ from __future__ import annotations
 
 import argparse
 import sys
+from threading import Thread
 
 from PySide6.QtCore import QTimer
 from PySide6.QtWidgets import QApplication, QMainWindow, QTabWidget
 import rclpy
+from rclpy.executors import ExternalShutdownException, SingleThreadedExecutor
 
 from the_calibrator.app.app_state import AppState
 from the_calibrator.app.theme import stylesheet
@@ -31,6 +33,10 @@ class MainWindow(QMainWindow):
         super().__init__()
         self.state = state
         self.bridge = bridge
+        self.executor = SingleThreadedExecutor()
+        self.executor.add_node(self.bridge)
+        self.ros_thread = Thread(target=self._spin_ros, daemon=True)
+        self.ros_thread.start()
         self.setWindowTitle('the_calibrator')
         tabs = QTabWidget()
         self.focus_tab = FocusFovTab(state)
@@ -42,21 +48,19 @@ class MainWindow(QMainWindow):
         tabs.addTab(FovSimulatorTab(state.vehicle_view_config), 'FOV Simulator')
         self.setCentralWidget(tabs)
         self.timer = QTimer(self)
-        self.timer.timeout.connect(self.spin_once)
+        self.timer.timeout.connect(self.refresh_from_bridge)
         self.timer.start(30)
 
-    def spin_once(self) -> None:
-        """Spin ROS callbacks and refresh live widgets."""
-        if not rclpy.ok():
-            self.timer.stop()
-            return
-        try:
-            rclpy.spin_once(self.bridge, timeout_sec=0.0)
-        except Exception:
-            if rclpy.ok():
-                raise
-            self.timer.stop()
-            return
+    def _spin_ros(self) -> None:
+        """Spin ROS callbacks in a background worker so the GUI stays live."""
+        while rclpy.ok():
+            try:
+                self.executor.spin_once(timeout_sec=0.1)
+            except ExternalShutdownException:
+                return
+
+    def refresh_from_bridge(self) -> None:
+        """Copy latest ROS data into GUI state and refresh live widgets."""
         sample = self.bridge.latest_sample()
         if sample.left is not None:
             self.state.last_left = sample.left
@@ -64,9 +68,15 @@ class MainWindow(QMainWindow):
             self.state.last_right = sample.right
         if sample.cloud is not None:
             self.state.last_cloud = sample.cloud
+        self.state.last_synced_sample = self.bridge.latest_synced_sample()
         self.state.left_info = self.bridge.left_info
         self.state.right_info = self.bridge.right_info
         self.focus_tab.refresh()
+
+    def closeEvent(self, event) -> None:
+        """Stop the background ROS executor during GUI shutdown."""
+        self.executor.shutdown()
+        super().closeEvent(event)
 
 
 def _parse_args(argv: list[str]) -> argparse.Namespace:

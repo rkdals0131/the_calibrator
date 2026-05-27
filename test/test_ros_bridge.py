@@ -44,6 +44,15 @@ def _sensors_config(transport='raw'):
     }
 
 
+def _topic_config(left_topic, right_topic, cloud_topic):
+    """Return a raw transport config with custom test topics."""
+    config = _sensors_config()
+    config['images']['left']['raw_topic'] = left_topic
+    config['images']['right']['raw_topic'] = right_topic
+    config['lidar']['points_topic'] = cloud_topic
+    return config
+
+
 def _cloud_msg():
     """Create a small PointCloud2 message with x/y/z fields."""
     msg = PointCloud2()
@@ -96,16 +105,18 @@ def test_ros_bridge_receives_default_raw_topics():
         msg = CvBridge().cv2_to_imgmsg(image, encoding='rgb8')
         msg.header.stamp.sec = 20
         deadline = time.time() + 3.0
-        while time.time() < deadline and not samples:
+        synced = None
+        while time.time() < deadline and synced is None:
             left_pub.publish(msg)
             right_pub.publish(msg)
             cloud_pub.publish(_cloud_msg())
             executor.spin_once(timeout_sec=0.05)
-        assert samples
-        assert samples[-1].left.image_bgr.shape == (4, 4, 3)
-        assert samples[-1].right.image_bgr.shape == (4, 4, 3)
-        assert samples[-1].cloud.frame_id == 'os_lidar'
-        assert samples[-1].cloud.points_xyz.tolist() == [[1.0, 2.0, 3.0]]
+            synced = bridge.latest_synced_sample()
+        assert synced is not None
+        assert synced.left.image_bgr.shape == (4, 4, 3)
+        assert synced.right.image_bgr.shape == (4, 4, 3)
+        assert synced.cloud.frame_id == 'os_lidar'
+        assert synced.cloud.points_xyz.tolist() == [[1.0, 2.0, 3.0]]
     finally:
         executor.remove_node(bridge)
         executor.remove_node(pub_node)
@@ -140,15 +151,71 @@ def test_ros_bridge_receives_default_compressed_topics():
         image[:, :] = [0, 255, 0]
         msg = _compressed_msg(image)
         deadline = time.time() + 3.0
-        while time.time() < deadline and not samples:
+        synced = None
+        while time.time() < deadline and synced is None:
             left_pub.publish(msg)
             right_pub.publish(msg)
             cloud_pub.publish(_cloud_msg())
             executor.spin_once(timeout_sec=0.05)
-        assert samples
-        assert samples[-1].left.encoding == 'compressed'
-        assert samples[-1].right.encoding == 'compressed'
-        assert samples[-1].cloud.points_xyz.tolist() == [[1.0, 2.0, 3.0]]
+            synced = bridge.latest_synced_sample()
+        assert synced is not None
+        assert synced.left.encoding == 'compressed'
+        assert synced.right.encoding == 'compressed'
+        assert synced.cloud.points_xyz.tolist() == [[1.0, 2.0, 3.0]]
+    finally:
+        executor.remove_node(bridge)
+        executor.remove_node(pub_node)
+        bridge.destroy_node()
+        pub_node.destroy_node()
+        if should_shutdown and rclpy.ok():
+            rclpy.shutdown()
+
+
+def test_ros_bridge_updates_live_images_without_cloud_sync():
+    """Live image callbacks update latest frames before a cloud sync arrives."""
+    if not rclpy.ok():
+        rclpy.init(args=None)
+        should_shutdown = True
+    else:
+        should_shutdown = False
+    config = _topic_config('/test_live/left', '/test_live/right', '/test_live/cloud')
+    bridge = RosBridge(config)
+    pub_node = Node('the_calibrator_live_only_test_publisher')
+    left_pub = pub_node.create_publisher(Image, '/test_live/left', 10)
+    right_pub = pub_node.create_publisher(Image, '/test_live/right', 10)
+    executor = SingleThreadedExecutor()
+    executor.add_node(bridge)
+    executor.add_node(pub_node)
+    try:
+        bridge_msg = CvBridge()
+        first = np.full((4, 4, 3), [255, 0, 0], dtype=np.uint8)
+        second = np.full((4, 4, 3), [0, 255, 0], dtype=np.uint8)
+        first_msg = bridge_msg.cv2_to_imgmsg(first, encoding='rgb8')
+        second_msg = bridge_msg.cv2_to_imgmsg(second, encoding='rgb8')
+        deadline = time.time() + 3.0
+        while time.time() < deadline and bridge.latest_sample().left is None:
+            left_pub.publish(first_msg)
+            right_pub.publish(first_msg)
+            executor.spin_once(timeout_sec=0.05)
+        assert bridge.latest_sample().left is not None
+        deadline = time.time() + 3.0
+        while time.time() < deadline:
+            left_pub.publish(second_msg)
+            right_pub.publish(second_msg)
+            executor.spin_once(timeout_sec=0.05)
+            latest = bridge.latest_sample()
+            if (
+                latest.left is not None
+                and latest.right is not None
+                and latest.left.image_bgr[0, 0].tolist() == [0, 255, 0]
+                and latest.right.image_bgr[0, 0].tolist() == [0, 255, 0]
+            ):
+                break
+        latest = bridge.latest_sample()
+        assert latest.left.image_bgr[0, 0].tolist() == [0, 255, 0]
+        assert latest.right.image_bgr[0, 0].tolist() == [0, 255, 0]
+        assert latest.cloud is None
+        assert bridge.latest_synced_sample() is None
     finally:
         executor.remove_node(bridge)
         executor.remove_node(pub_node)

@@ -32,32 +32,32 @@ class SnapshotTab(QWidget):
 
     def save_current(self) -> None:
         """Save the latest synchronized sample."""
-        if (self.state.last_left is None or self.state.last_right is None
-                or self.state.last_cloud is None):
+        sample = self.state.last_synced_sample
+        if sample is None or sample.left is None or sample.right is None or sample.cloud is None:
             self.status.setText('Waiting for synchronized left/right/cloud sample')
             return
-        stamp = self.state.last_cloud.stamp_sec
+        stamp = sample.cloud.stamp_sec
         snapshot = SnapshotInput(
-            left_image_bgr=self.state.last_left.image_bgr,
-            right_image_bgr=self.state.last_right.image_bgr,
-            cloud_xyz=self.state.last_cloud.points_xyz,
+            left_image_bgr=sample.left.image_bgr,
+            right_image_bgr=sample.right.image_bgr,
+            cloud_xyz=sample.cloud.points_xyz,
             sync_stamp_sec=stamp,
             left_meta={
                 'topic': self.state.sensors_config['images']['left']['raw_topic'],
-                'frame_id': self.state.last_left.frame_id,
-                'stamp_sec': self.state.last_left.stamp_sec,
+                'frame_id': sample.left.frame_id,
+                'stamp_sec': sample.left.stamp_sec,
             },
             right_meta={
                 'topic': self.state.sensors_config['images']['right']['raw_topic'],
-                'frame_id': self.state.last_right.frame_id,
-                'stamp_sec': self.state.last_right.stamp_sec,
+                'frame_id': sample.right.frame_id,
+                'stamp_sec': sample.right.stamp_sec,
             },
             cloud_meta={
                 'topic': self.state.sensors_config['lidar']['points_topic'],
-                'frame_id': self.state.last_cloud.frame_id,
-                'stamp_sec': self.state.last_cloud.stamp_sec,
+                'frame_id': sample.cloud.frame_id,
+                'stamp_sec': sample.cloud.stamp_sec,
             },
-            cloud_intensity=self.state.last_cloud.fields.get('intensity'),
+            cloud_intensity=sample.cloud.fields.get('intensity'),
         )
         record = save_snapshot(self.session, snapshot)
         self.status.setText(f"Saved snapshot {record['id']} to {record['meta_path']}")

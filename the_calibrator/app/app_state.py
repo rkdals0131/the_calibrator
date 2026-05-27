@@ -21,6 +21,7 @@ class AppState:
     last_left: Any | None = None
     last_right: Any | None = None
     last_cloud: Any | None = None
+    last_synced_sample: Any | None = None
     left_info: Any | None = None
     right_info: Any | None = None
     left_focus: FocusScore | None = None

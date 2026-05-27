@@ -34,6 +34,9 @@ class CharucoDetector:
         self.dictionary = board.getDictionary()
         self.parameters = cv2.aruco.DetectorParameters()
         self._detector = None
+        self._charuco_detector = None
+        if hasattr(cv2.aruco, 'CharucoDetector'):
+            self._charuco_detector = cv2.aruco.CharucoDetector(board)
         if hasattr(cv2.aruco, 'ArucoDetector'):
             self._detector = cv2.aruco.ArucoDetector(self.dictionary,
                                                      self.parameters)
@@ -41,6 +44,14 @@ class CharucoDetector:
     def detect(self, image_bgr: np.ndarray) -> CharucoDetection:
         """Detect ChArUco features in an OpenCV BGR image."""
         gray = to_gray(image_bgr)
+        if self._charuco_detector is not None:
+            charuco_corners, charuco_ids, marker_corners, marker_ids = (
+                self._charuco_detector.detectBoard(gray)
+            )
+            return CharucoDetection(marker_corners=marker_corners,
+                                    marker_ids=marker_ids,
+                                    charuco_corners=charuco_corners,
+                                    charuco_ids=charuco_ids)
         if self._detector is not None:
             marker_corners, marker_ids, _ = self._detector.detectMarkers(gray)
         else:

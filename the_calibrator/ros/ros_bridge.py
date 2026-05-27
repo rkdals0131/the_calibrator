@@ -42,6 +42,7 @@ class RosBridge(Node):
         self._latest_left = None
         self._latest_right = None
         self._latest_cloud = None
+        self._latest_sync = None
         images = sensors_config.get('images', {})
         lidar = sensors_config.get('lidar', {})
         transport = str(images.get('image_transport', 'raw')).lower()
@@ -66,6 +67,24 @@ class RosBridge(Node):
         )
         self.cloud_sub = message_filters.Subscriber(
             self, PointCloud2, lidar_topic, qos_profile=qos_profile(lidar.get('qos', {}))
+        )
+        self.create_subscription(
+            left_msg,
+            left_topic,
+            self._left_callback,
+            qos_profile(left_cfg.get('qos', {})),
+        )
+        self.create_subscription(
+            right_msg,
+            right_topic,
+            self._right_callback,
+            qos_profile(right_cfg.get('qos', {})),
+        )
+        self.create_subscription(
+            PointCloud2,
+            lidar_topic,
+            self._cloud_callback,
+            qos_profile(lidar.get('qos', {})),
         )
         sync = sensors_config.get('sync', {})
         self.synchronizer = message_filters.ApproximateTimeSynchronizer(
@@ -93,19 +112,46 @@ class RosBridge(Node):
             return decode_compressed_image(msg)
         return decode_raw_image(msg)
 
+    def _left_callback(self, msg: Any) -> None:
+        """Handle a live left image without waiting for LiDAR synchronization."""
+        self._latest_left = self._decode_image(msg)
+        self._emit_latest('LIVE')
+
+    def _right_callback(self, msg: Any) -> None:
+        """Handle a live right image without waiting for LiDAR synchronization."""
+        self._latest_right = self._decode_image(msg)
+        self._emit_latest('LIVE')
+
+    def _cloud_callback(self, msg: PointCloud2) -> None:
+        """Handle a live cloud summary without waiting for image synchronization."""
+        self._latest_cloud = decode_pointcloud2(msg)
+        self._emit_latest('LIVE')
+
     def _sync_callback(self, left_msg: Any, right_msg: Any, cloud_msg: Any) -> None:
         """Handle synchronized left/right/cloud messages."""
-        self._latest_left = self._decode_image(left_msg)
-        self._latest_right = self._decode_image(right_msg)
-        self._latest_cloud = decode_pointcloud2(cloud_msg)
+        left = self._decode_image(left_msg)
+        right = self._decode_image(right_msg)
+        cloud = decode_pointcloud2(cloud_msg)
+        self._latest_left = left
+        self._latest_right = right
+        self._latest_cloud = cloud
+        self._latest_sync = RosSample(left, right, cloud, 'SYNCED')
+        self._emit_latest('SYNCED')
+
+    def _emit_latest(self, sync_status: str) -> None:
+        """Emit the most recent decoded data to optional observers."""
         if self.on_sample is not None:
             self.on_sample(RosSample(self._latest_left, self._latest_right,
-                                     self._latest_cloud, 'SYNCED'))
+                                     self._latest_cloud, sync_status))
 
     def latest_sample(self) -> RosSample:
         """Return the most recent decoded data."""
         return RosSample(self._latest_left, self._latest_right,
                          self._latest_cloud, 'WAITING')
+
+    def latest_synced_sample(self) -> RosSample | None:
+        """Return the latest approximate-time synchronized triple, if any."""
+        return self._latest_sync
 
 
 def init_ros_if_needed() -> None:
