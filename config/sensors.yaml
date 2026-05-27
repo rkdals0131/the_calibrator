@@ -1,0 +1,58 @@
+# config/sensors.yaml
+
+ros:
+  distro: humble
+  package_name: the_calibrator
+
+images:
+  resolution:
+    width: 800
+    height: 600
+  internal_color_order: bgr8
+  image_transport: raw  # raw | compressed
+
+  left:
+    raw_topic: /left/image_raw
+    compressed_topic: /left/image_raw/compressed
+    camera_info_topic: /left/camera_info
+    optical_frame: left_cam_optical_frame
+    qos:
+      reliability: reliable
+      durability: volatile
+      history: keep_last
+      depth: 10
+
+  right:
+    raw_topic: /right/image_raw
+    compressed_topic: /right/image_raw/compressed
+    camera_info_topic: /right/camera_info
+    optical_frame: right_cam_optical_frame
+    qos:
+      reliability: reliable
+      durability: volatile
+      history: keep_last
+      depth: 10
+
+lidar:
+  points_topic: /ouster/points
+  preferred_frame: os_sensor
+  cloud_frame_from_msg: true
+  expected_cloud_frame: os_lidar
+  qos:
+    reliability: best_effort
+    durability: volatile
+    history: keep_last
+    depth: 5
+
+sync:
+  mode: approximate
+  queue_size: 20
+  slop_sec: 0.05
+
+storage:
+  root_dir: calib_data
+  current_dir_name: current
+  archive_existing_current_on_start: true
+  image_format: png
+  cloud_format: pcd
+  yaml_float_precision: 8

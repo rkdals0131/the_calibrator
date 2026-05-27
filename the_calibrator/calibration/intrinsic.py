@@ -1,0 +1,114 @@
+"""ChArUco based intrinsic calibration helpers."""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+
+import cv2
+import numpy as np
+
+from the_calibrator.calibration.projection import CameraModel
+
+
+@dataclass(frozen=True)
+class IntrinsicResult:
+    """Primary pinhole/plumb-bob intrinsic calibration result."""
+
+    camera: CameraModel
+    rms_px: float
+    valid_image_count: int
+    image_size: tuple[int, int]
+
+    @property
+    def quality_label(self) -> str:
+        """Return the documented quality label for the RMS value."""
+        if self.rms_px < 0.5:
+            return 'GOOD'
+        if self.rms_px < 1.0:
+            return 'USABLE'
+        return 'CHECK_AGAIN'
+
+
+def camera_info_yaml(result: IntrinsicResult, camera_name: str) -> dict[str, object]:
+    """Return a camera_info-compatible YAML mapping."""
+    camera = result.camera
+    return {
+        'image_width': int(camera.width),
+        'image_height': int(camera.height),
+        'camera_name': camera_name,
+        'camera_matrix': {
+            'rows': 3,
+            'cols': 3,
+            'data': camera.camera_matrix.reshape(-1).astype(float).tolist(),
+        },
+        'distortion_model': camera.distortion_model,
+        'distortion_coefficients': {
+            'rows': 1,
+            'cols': int(camera.distortion.size),
+            'data': camera.distortion.reshape(-1).astype(float).tolist(),
+        },
+        'rectification_matrix': {
+            'rows': 3,
+            'cols': 3,
+            'data': np.eye(3).reshape(-1).astype(float).tolist(),
+        },
+        'projection_matrix': {
+            'rows': 3,
+            'cols': 4,
+            'data': np.column_stack((camera.camera_matrix, [0.0, 0.0, 0.0]))
+            .reshape(-1)
+            .astype(float)
+            .tolist(),
+        },
+        'calibration_rms_px': float(result.rms_px),
+        'valid_image_count': int(result.valid_image_count),
+        'quality_label': result.quality_label,
+    }
+
+
+def corner_coverage_heatmap(
+    all_charuco_corners: list[np.ndarray],
+    image_size: tuple[int, int],
+    grid_size: tuple[int, int] = (8, 6),
+) -> dict[str, object]:
+    """Count observed ChArUco corners in an image-space grid."""
+    width, height = image_size
+    cols, rows = grid_size
+    heatmap = np.zeros((rows, cols), dtype=int)
+    for corners in all_charuco_corners:
+        points = np.asarray(corners, dtype=np.float64).reshape(-1, 2)
+        for u, v in points:
+            col = int(np.clip(u / max(width, 1) * cols, 0, cols - 1))
+            row = int(np.clip(v / max(height, 1) * rows, 0, rows - 1))
+            heatmap[row, col] += 1
+    return {
+        'grid_cols': cols,
+        'grid_rows': rows,
+        'image_width': width,
+        'image_height': height,
+        'counts': heatmap.tolist(),
+    }
+
+
+def calibrate_charuco_pinhole(
+    all_charuco_corners: list[np.ndarray],
+    all_charuco_ids: list[np.ndarray],
+    board: object,
+    image_size: tuple[int, int],
+) -> IntrinsicResult:
+    """Run OpenCV ChArUco pinhole calibration."""
+    if not all_charuco_corners:
+        raise ValueError('No ChArUco observations captured')
+    rms, matrix, distortion, _rvecs, _tvecs = cv2.aruco.calibrateCameraCharuco(
+        charucoCorners=all_charuco_corners,
+        charucoIds=all_charuco_ids,
+        board=board,
+        imageSize=image_size,
+        cameraMatrix=None,
+        distCoeffs=None,
+    )
+    camera = CameraModel(width=image_size[0], height=image_size[1],
+                         camera_matrix=matrix, distortion=distortion)
+    return IntrinsicResult(camera=camera, rms_px=float(rms),
+                           valid_image_count=len(all_charuco_corners),
+                           image_size=image_size)
