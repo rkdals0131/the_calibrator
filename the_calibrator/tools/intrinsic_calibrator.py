@@ -1,5 +1,7 @@
 """ROS2/OpenCV ChArUco intrinsic calibration tool."""
 
+# flake8: noqa: E402
+
 from __future__ import annotations
 
 import argparse
@@ -8,7 +10,18 @@ import os
 from pathlib import Path
 import sys
 
-import cv2
+if not os.environ.get('QT_QPA_FONTDIR'):
+    for _font_path in (
+        '/usr/share/fonts/truetype/dejavu',
+        '/usr/share/fonts/truetype/liberation2',
+        '/usr/share/fonts',
+    ):
+        if Path(_font_path).exists():
+            os.environ['QT_QPA_FONTDIR'] = _font_path
+            break
+os.environ.setdefault('QT_LOGGING_RULES', 'qt.qpa.fonts=false')
+
+import cv2  # noqa: E402
 import rclpy
 from rclpy.node import Node
 from sensor_msgs.msg import CompressedImage, Image
@@ -119,20 +132,6 @@ def _v4l2_overrides(args: argparse.Namespace) -> dict[str, object]:
         'fps': args.fps,
         'fourcc': args.fourcc,
     }
-
-
-def _configure_qt_fonts() -> None:
-    """Point OpenCV's Qt backend at system fonts when wheel fonts are missing."""
-    if os.environ.get('QT_QPA_FONTDIR'):
-        return
-    for path in (
-        '/usr/share/fonts/truetype/dejavu',
-        '/usr/share/fonts/truetype/liberation2',
-        '/usr/share/fonts',
-    ):
-        if Path(path).exists():
-            os.environ['QT_QPA_FONTDIR'] = path
-            return
 
 
 def _save(args: argparse.Namespace, sensors_config: dict, calibration_config: dict,
@@ -269,7 +268,6 @@ def main(argv: list[str] | None = None) -> int:
     board_config = config_from_mapping(configs.calibration)
     board = create_board(board_config)
     detector = CharucoDetector(board)
-    _configure_qt_fonts()
     if args.source == 'ros':
         return _run_ros(args, configs, board, detector)
     return _run_v4l2(args, configs, board, detector)

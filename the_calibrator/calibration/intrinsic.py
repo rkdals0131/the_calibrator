@@ -99,16 +99,52 @@ def calibrate_charuco_pinhole(
     """Run OpenCV ChArUco pinhole calibration."""
     if not all_charuco_corners:
         raise ValueError('No ChArUco observations captured')
-    rms, matrix, distortion, _rvecs, _tvecs = cv2.aruco.calibrateCameraCharuco(
-        charucoCorners=all_charuco_corners,
-        charucoIds=all_charuco_ids,
-        board=board,
-        imageSize=image_size,
-        cameraMatrix=None,
-        distCoeffs=None,
-    )
+    if hasattr(cv2.aruco, 'calibrateCameraCharuco'):
+        rms, matrix, distortion, _rvecs, _tvecs = cv2.aruco.calibrateCameraCharuco(
+            charucoCorners=all_charuco_corners,
+            charucoIds=all_charuco_ids,
+            board=board,
+            imageSize=image_size,
+            cameraMatrix=None,
+            distCoeffs=None,
+        )
+    else:
+        object_points, image_points = _charuco_points_for_calibrate_camera(
+            all_charuco_corners, all_charuco_ids, board
+        )
+        rms, matrix, distortion, _rvecs, _tvecs = cv2.calibrateCamera(
+            object_points,
+            image_points,
+            image_size,
+            None,
+            None,
+        )
     camera = CameraModel(width=image_size[0], height=image_size[1],
                          camera_matrix=matrix, distortion=distortion)
     return IntrinsicResult(camera=camera, rms_px=float(rms),
                            valid_image_count=len(all_charuco_corners),
                            image_size=image_size)
+
+
+def _charuco_points_for_calibrate_camera(
+    all_charuco_corners: list[np.ndarray],
+    all_charuco_ids: list[np.ndarray],
+    board: object,
+) -> tuple[list[np.ndarray], list[np.ndarray]]:
+    """Map ChArUco corner ids to object/image points for cv2.calibrateCamera."""
+    board_corners = np.asarray(board.getChessboardCorners(), dtype=np.float32)
+    object_points = []
+    image_points = []
+    for corners, ids in zip(all_charuco_corners, all_charuco_ids):
+        if ids is None or corners is None:
+            continue
+        flat_ids = np.asarray(ids, dtype=np.int32).reshape(-1)
+        image = np.asarray(corners, dtype=np.float32).reshape(-1, 2)
+        valid = (flat_ids >= 0) & (flat_ids < len(board_corners))
+        if int(valid.sum()) < 4:
+            continue
+        object_points.append(board_corners[flat_ids[valid]].reshape(-1, 1, 3))
+        image_points.append(image[valid].reshape(-1, 1, 2))
+    if not object_points:
+        raise ValueError('No valid ChArUco corner ids captured')
+    return object_points, image_points
