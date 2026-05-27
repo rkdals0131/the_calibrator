@@ -344,6 +344,10 @@ DFOV = 2 * atan(diagonal_px / (2 * f_avg))
 
 ## 8. Intrinsic calibration
 
+The operator-facing default reads the camera directly through OpenCV/V4L2
+using `images.v4l2.<camera>` from `sensors.yaml`. ROS topic input is still
+available for replay/debugging with `--source ros`.
+
 ### 8.1 Primary model
 
 ```text

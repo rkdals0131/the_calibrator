@@ -121,12 +121,17 @@ GUI는 이제 두 탭만 제공합니다.
 ### 3. `intrinsic_calibrator`
 
 목적: 각 카메라별 ChArUco intrinsic calibration을 OpenCV 창에서 수행합니다.
+기본 입력은 `config/sensors.yaml`의 `images.v4l2.<camera>` 장치입니다.
 
 사용 예:
 
 ```bash
 ros2 run the_calibrator intrinsic_calibrator --camera left
+ros2 run the_calibrator intrinsic_calibrator --camera right
+ros2 run the_calibrator intrinsic_calibrator --camera left --device /dev/video4
 ```
+
+ROS image topic으로 강제로 실행하려면 `--source ros`를 붙입니다.
 
 단축키:
 

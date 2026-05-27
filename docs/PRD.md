@@ -97,7 +97,8 @@ Exact dictionary count: DICT_5X5_50 / 100 / 250 / 1000
 ### R7. Intrinsic calibration
 
 - Separate OpenCV-window tool launched with `ros2 run the_calibrator intrinsic_calibrator`.
-- Live ROS image capture only.
+- Default input is direct V4L2/OpenCV capture from `images.v4l2.<camera>`.
+- ROS image topic input remains available with `--source ros`.
 - Primary output: pinhole + plumb_bob.
 - Keyboard capture/save workflow: capture with `space`/`c`, undo with `u`, solve and save with `s`.
 - Save RMS, valid image count, corner coverage heatmap, and camera_info-compatible YAML.

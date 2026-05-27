@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 from datetime import datetime
+import os
 from pathlib import Path
 import sys
 
@@ -26,6 +27,10 @@ from the_calibrator.ros.image_subscriber import (
 )
 from the_calibrator.ros.qos import qos_profile
 from the_calibrator.storage.yaml_io import write_yaml
+from the_calibrator.video.v4l2_capture import (
+    OpenCvV4L2Camera,
+    settings_from_config,
+)
 
 
 class IntrinsicImageNode(Node):
@@ -68,10 +73,16 @@ def _parse_args(argv: list[str]) -> argparse.Namespace:
     """Parse command-line arguments."""
     parser = argparse.ArgumentParser()
     parser.add_argument('--camera', choices=['left', 'right'], default='left')
+    parser.add_argument('--source', choices=['v4l2', 'ros'], default='v4l2')
     parser.add_argument('--sensors-config', default=None)
     parser.add_argument('--calibration-config', default=None)
     parser.add_argument('--output', default=None)
     parser.add_argument('--min-captures', type=int, default=10)
+    parser.add_argument('--device', default=None)
+    parser.add_argument('--width', type=int, default=None)
+    parser.add_argument('--height', type=int, default=None)
+    parser.add_argument('--fps', type=float, default=None)
+    parser.add_argument('--fourcc', default=None)
     args, _unknown = parser.parse_known_args(argv)
     return args
 
@@ -99,6 +110,31 @@ def _overlay(image, camera: str, count: int, visible: bool):
     return output
 
 
+def _v4l2_overrides(args: argparse.Namespace) -> dict[str, object]:
+    """Return V4L2 setting overrides from command-line args."""
+    return {
+        'device': args.device,
+        'width': args.width,
+        'height': args.height,
+        'fps': args.fps,
+        'fourcc': args.fourcc,
+    }
+
+
+def _configure_qt_fonts() -> None:
+    """Point OpenCV's Qt backend at system fonts when wheel fonts are missing."""
+    if os.environ.get('QT_QPA_FONTDIR'):
+        return
+    for path in (
+        '/usr/share/fonts/truetype/dejavu',
+        '/usr/share/fonts/truetype/liberation2',
+        '/usr/share/fonts',
+    ):
+        if Path(path).exists():
+            os.environ['QT_QPA_FONTDIR'] = path
+            return
+
+
 def _save(args: argparse.Namespace, sensors_config: dict, calibration_config: dict,
           board, all_corners: list, all_ids: list, image_size: tuple[int, int]) -> Path:
     """Run ChArUco calibration and save a YAML result."""
@@ -118,13 +154,80 @@ def _save(args: argparse.Namespace, sensors_config: dict, calibration_config: di
     return output
 
 
-def main(argv: list[str] | None = None) -> int:
-    """Run the live ChArUco intrinsic calibration workflow."""
-    args = _parse_args(list(sys.argv[1:] if argv is None else argv))
-    configs = load_config_set(args.sensors_config, args.calibration_config)
-    board_config = config_from_mapping(configs.calibration)
-    board = create_board(board_config)
-    detector = CharucoDetector(board)
+def _handle_key(args: argparse.Namespace, configs, board, frame,
+                detection, all_corners: list, all_ids: list,
+                image_size: tuple[int, int] | None, logger) -> tuple[bool, object]:
+    """Handle OpenCV keyboard shortcuts for intrinsic capture."""
+    key = cv2.waitKey(1) & 0xFF
+    if key in (ord(' '), ord('c'), 13):
+        if detection.visible and detection.charuco_corners is not None:
+            all_corners.append(detection.charuco_corners.copy())
+            all_ids.append(detection.charuco_ids.copy())
+            image_size = (frame.shape[1], frame.shape[0])
+            logger(f'Captured {len(all_corners)} frames')
+        else:
+            logger('ChArUco board is not visible')
+    elif key == ord('u') and all_corners:
+        all_corners.pop()
+        all_ids.pop()
+        logger(f'Undo: {len(all_corners)} frames remain')
+    elif key == ord('s'):
+        if image_size is None:
+            logger('No valid ChArUco captures yet')
+        else:
+            try:
+                path = _save(args, configs.sensors, configs.calibration,
+                             board, all_corners, all_ids, image_size)
+                logger(f'Intrinsic calibration saved to {path}')
+            except Exception as exc:
+                logger(str(exc))
+    elif key in (27, ord('q')):
+        return True, image_size
+    return False, image_size
+
+
+def _run_v4l2(args: argparse.Namespace, configs, board, detector) -> int:
+    """Run intrinsic calibration from a direct V4L2 camera."""
+    settings = settings_from_config(
+        configs.sensors, args.camera, _v4l2_overrides(args)
+    )
+    camera = OpenCvV4L2Camera(settings)
+    negotiated = camera.negotiated
+    print(
+        f'Opened {negotiated.device}: {negotiated.width}x{negotiated.height} '
+        f'@ {negotiated.fps:.1f} {negotiated.fourcc}'
+    )
+    window = f'the_calibrator {args.camera} intrinsic'
+    cv2.namedWindow(window, cv2.WINDOW_NORMAL)
+    all_corners = []
+    all_ids = []
+    image_size = None
+    try:
+        while True:
+            frame = camera.read()
+            if frame is None:
+                print('Camera read failed')
+                key = cv2.waitKey(1) & 0xFF
+                if key in (27, ord('q')):
+                    return 1
+                continue
+            detection = detector.detect(frame)
+            display = detector.draw(frame, detection)
+            cv2.imshow(window, _overlay(display, args.camera, len(all_corners),
+                                        detection.visible))
+            done, image_size = _handle_key(
+                args, configs, board, frame, detection, all_corners, all_ids,
+                image_size, print,
+            )
+            if done:
+                return 0
+    finally:
+        camera.release()
+        cv2.destroyAllWindows()
+
+
+def _run_ros(args: argparse.Namespace, configs, board, detector) -> int:
+    """Run intrinsic calibration from a ROS image topic."""
     rclpy.init(args=None)
     node = IntrinsicImageNode(configs.sensors, args.camera)
     window = f'the_calibrator {args.camera} intrinsic'
@@ -145,36 +248,31 @@ def main(argv: list[str] | None = None) -> int:
             display = detector.draw(frame, detection)
             cv2.imshow(window, _overlay(display, args.camera, len(all_corners),
                                         detection.visible))
-            key = cv2.waitKey(1) & 0xFF
-            if key in (ord(' '), ord('c'), 13):
-                if detection.visible and detection.charuco_corners is not None:
-                    all_corners.append(detection.charuco_corners.copy())
-                    all_ids.append(detection.charuco_ids.copy())
-                    image_size = (frame.shape[1], frame.shape[0])
-                    node.get_logger().info(f'Captured {len(all_corners)} frames')
-                else:
-                    node.get_logger().warn('ChArUco board is not visible')
-            elif key == ord('u') and all_corners:
-                all_corners.pop()
-                all_ids.pop()
-                node.get_logger().info(f'Undo: {len(all_corners)} frames remain')
-            elif key == ord('s'):
-                if image_size is None:
-                    node.get_logger().error('No valid ChArUco captures yet')
-                    continue
-                try:
-                    path = _save(args, configs.sensors, configs.calibration,
-                                 board, all_corners, all_ids, image_size)
-                    node.get_logger().info(f'Intrinsic calibration saved to {path}')
-                except Exception as exc:
-                    node.get_logger().error(str(exc))
-            elif key in (27, ord('q')):
+            done, image_size = _handle_key(
+                args, configs, board, frame, detection, all_corners, all_ids,
+                image_size, node.get_logger().info,
+            )
+            if done:
                 return 0
+        return 0
     finally:
         cv2.destroyAllWindows()
         node.destroy_node()
         if rclpy.ok():
             rclpy.shutdown()
+
+
+def main(argv: list[str] | None = None) -> int:
+    """Run the live ChArUco intrinsic calibration workflow."""
+    args = _parse_args(list(sys.argv[1:] if argv is None else argv))
+    configs = load_config_set(args.sensors_config, args.calibration_config)
+    board_config = config_from_mapping(configs.calibration)
+    board = create_board(board_config)
+    detector = CharucoDetector(board)
+    _configure_qt_fonts()
+    if args.source == 'ros':
+        return _run_ros(args, configs, board, detector)
+    return _run_v4l2(args, configs, board, detector)
 
 
 if __name__ == '__main__':
