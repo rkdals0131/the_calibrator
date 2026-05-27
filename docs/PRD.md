@@ -2,7 +2,7 @@
 
 ## 1. Product summary
 
-`the_calibrator` is an offline ROS 2 Humble calibration workstation for a Formula Student autonomous vehicle. It integrates camera lens tuning, camera intrinsic calibration, camera-LiDAR extrinsic calibration, synchronized data capture, and projection verification into a single GUI.
+`the_calibrator` is an offline ROS 2 Humble calibration toolset for a Formula Student autonomous vehicle. Camera lens tuning and FOV simulation remain in a small GUI, while intrinsic calibration, sample capture, point picking, and extrinsic solving run as separate `ros2 run` tools.
 
 ---
 
@@ -85,20 +85,22 @@ Exact dictionary count: DICT_5X5_50 / 100 / 250 / 1000
 
 ### R6. Focus/FOV tuning
 
+- Run through V4L2/OpenCV direct camera capture, not ROS image topics.
+- Request 800x600 and 60 FPS or higher when supported by the camera.
 - Show live focus score, higher is better.
 - Show time plot.
 - Use image-only metrics when ChArUco is not visible.
 - Fuse ChArUco detection quality when visible.
-- Show approximate `fx`, `fy`, HFOV, VFOV, diagonal FOV.
-- Hold last valid FOV when ChArUco disappears.
+- Use log compression, rolling percentile normalization, gamma, and EMA smoothing so score changes do not saturate too aggressively.
 - No auto-save of best focus frame.
 
 ### R7. Intrinsic calibration
 
-- Live capture only.
+- Separate OpenCV-window tool launched with `ros2 run the_calibrator intrinsic_calibrator`.
+- Live ROS image capture only.
 - Primary output: pinhole + plumb_bob.
-- Also compute fisheye candidate and show comparison.
-- Show RMS, valid image count, corner coverage heatmap.
+- Keyboard capture/save workflow: capture with `space`/`c`, undo with `u`, solve and save with `s`.
+- Save RMS, valid image count, corner coverage heatmap, and camera_info-compatible YAML.
 - Optional warning labels:
   - RMS < 0.5 px: good
   - RMS 0.5-1.0 px: usable
@@ -106,6 +108,8 @@ Exact dictionary count: DICT_5X5_50 / 100 / 250 / 1000
 
 ### R8. Snapshot storage
 
+- No GUI snapshot tab.
+- Provide `ros2 run the_calibrator capture_sample` for synchronized sample capture.
 - Store synchronized left image, right image, and LiDAR cloud.
 - Use approximate time synchronization.
 - Store images as PNG by default.
@@ -115,12 +119,13 @@ Exact dictionary count: DICT_5X5_50 / 100 / 250 / 1000
 
 ### R9. Extrinsic calibration
 
+- Separate OpenCV/Open3D point picking and solve tools.
 - Manual 2D image point ↔ 3D LiDAR point correspondence.
 - Minimum 6 pairs, recommend 10+.
 - Allow ChArUco points and arbitrary environmental points.
 - Use Open3D for point cloud picker.
 - Single point selection, no cluster average in MVP.
-- Support undo/redo/delete.
+- Support image-point undo.
 - Show point numbers clearly.
 - Save correspondences.
 - Save primary transform from LiDAR frame to camera optical frame.

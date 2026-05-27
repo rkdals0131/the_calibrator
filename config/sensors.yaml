@@ -11,6 +11,20 @@ images:
   internal_color_order: bgr8
   image_transport: raw  # raw | compressed
 
+  v4l2:
+    left:
+      device: /dev/video0
+      width: 800
+      height: 600
+      fps: 60
+      fourcc: MJPG
+    right:
+      device: /dev/video1
+      width: 800
+      height: 600
+      fps: 60
+      fourcc: MJPG
+
   left:
     raw_topic: /left/image_raw
     compressed_topic: /left/image_raw/compressed

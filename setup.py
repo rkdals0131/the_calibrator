@@ -20,7 +20,7 @@ setup(
     zip_safe=True,
     maintainer='user1',
     maintainer_email='kikiws70@gmail.com',
-    description='Offline camera and LiDAR calibration workstation for Formula Student AVs.',
+    description='Offline camera and LiDAR calibration tools for Formula Student AVs.',
     license='Apache-2.0',
     extras_require={
         'test': [
@@ -30,6 +30,12 @@ setup(
     entry_points={
         'console_scripts': [
             'calibrator_gui = the_calibrator.app.gui_main:main',
+            'live_focus_fov = the_calibrator.tools.live_focus_fov:main',
+            'fov_simulator = the_calibrator.tools.fov_simulator:main',
+            'intrinsic_calibrator = the_calibrator.tools.intrinsic_calibrator:main',
+            'capture_sample = the_calibrator.tools.capture_sample:main',
+            'extract_correspondences = the_calibrator.tools.extract_correspondences:main',
+            'extrinsic_calibrator = the_calibrator.tools.extrinsic_calibrator:main',
         ],
     },
 )

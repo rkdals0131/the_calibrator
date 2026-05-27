@@ -3,7 +3,7 @@
 <package format="3">
   <name>the_calibrator</name>
   <version>0.0.0</version>
-  <description>Offline camera and LiDAR calibration workstation for Formula Student AVs.</description>
+  <description>Offline camera and LiDAR calibration tools for Formula Student AVs.</description>
   <maintainer email="kikiws70@gmail.com">user1</maintainer>
   <license>Apache-2.0</license>
 

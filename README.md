@@ -1,14 +1,13 @@
 # the_calibrator
 
-ROS 2 Humble용 카메라-라이다 캘리브레이션/렌즈 셋업 통합 툴입니다.
+ROS 2 Humble용 카메라-라이다 캘리브레이션/렌즈 셋업 툴 모음입니다.
 
-`the_calibrator`는 주행 중 perception node가 아니라, 센서 장착 후 오프라인에서 다음 작업을 한 번에 처리하기 위한 동아리 전용 도구입니다.
+`the_calibrator`는 주행 중 perception node가 아니라, 센서 장착 후 오프라인에서 작업별로 실행하는 동아리 전용 도구입니다.
 
 - ChArUco 기반 카메라 intrinsic calibration
-- 수동 가변초점/가변화각 렌즈의 focus score와 approximate FOV 모니터링
-- 좌/우 카메라 + LiDAR 동기 snapshot 저장
-- 이미지 2D 점과 LiDAR 3D 점 수동 대응점 기반 camera-LiDAR extrinsic calibration
-- LiDAR point projection overlay 검증 이미지 저장 및 ROS 2 topic 발행
+- OpenCV/V4L2 기반 live focus 모니터링
+- 좌/우 카메라 + LiDAR 동기 샘플 저장
+- 이미지 2D 점과 LiDAR 3D 점 수동 대응점 기반 extrinsic calibration
 - Formula Student 차량 top-view 기반 FOV/차선/신호등 스케일 시뮬레이터
 
 > 실제 ROS 2 package name은 소문자 컨벤션에 맞춰 `the_calibrator`를 사용합니다. 프로젝트 표시명이나 저장소명은 필요하면 `the_Calibrator`로 둘 수 있습니다.
@@ -71,6 +70,13 @@ colcon build --symlink-install --packages-select the_calibrator
 source install/setup.bash
 
 ros2 launch the_calibrator calibrator_gui.launch.py
+
+# 또는 작업별 실행
+ros2 run the_calibrator live_focus_fov
+ros2 run the_calibrator intrinsic_calibrator --camera left
+ros2 run the_calibrator capture_sample
+ros2 run the_calibrator extract_correspondences --camera left
+ros2 run the_calibrator extrinsic_calibrator --camera left
 ```
 
 launch는 기본적으로 세 개 config를 읽습니다.
@@ -85,42 +91,55 @@ GUI 안에서 config를 수정하지 않습니다. 동아리원은 config 파일
 
 ---
 
-## Main GUI tabs
+## Tools
 
-### 1. Live Focus / FOV
+### 1. `calibrator_gui`
 
-목적: 렌즈 줌링/포커스링을 손으로 돌리면서 초점과 대략적인 화각을 확인합니다.
+GUI는 이제 두 탭만 제공합니다.
+
+- `Live Focus / FOV`: V4L2 카메라를 OpenCV로 직접 읽어 focus score와 ChArUco overlay를 표시합니다.
+- `FOV Simulator`: 차량 top-view, HFOV/yaw slider, 신호등 픽셀 크기 근사를 표시합니다.
+
+### 2. `live_focus_fov`
+
+목적: 렌즈 줌링/포커스링을 손으로 돌리면서 초점을 빠르게 확인합니다. ROS topic을 거치지 않고 V4L2 장치를 직접 열기 때문에 프레임레이트를 우선합니다.
+
+기본 설정:
+
+- `/dev/video0`, `/dev/video1`
+- 800x600
+- MJPG
+- 60 FPS 요청
+- 실제 negotiated resolution/FPS/FOURCC 화면 표시
 
 표시값:
 
 - left/right live image
 - ChArUco detection overlay
 - focus score, 높을수록 좋음
-- focus score time plot
-- `fx`, `fy`, `f_avg` in pixel
-- HFOV, VFOV, diagonal FOV
-- ChArUco visible/last valid 상태
-- ChArUco가 안 보이면 FOV/focal은 last valid hold, focus score는 image 전체 기준으로 계속 업데이트
+- measured display FPS
+- ChArUco visible 상태
 
-### 2. Intrinsic
+### 3. `intrinsic_calibrator`
 
-목적: 각 카메라별 ChArUco intrinsic calibration을 수행합니다.
+목적: 각 카메라별 ChArUco intrinsic calibration을 OpenCV 창에서 수행합니다.
 
-기본 모델:
+사용 예:
 
-- primary: pinhole + `plumb_bob`
-- secondary: fisheye 병렬 계산 후 RMS 비교 표시
+```bash
+ros2 run the_calibrator intrinsic_calibrator --camera left
+```
 
-표시값:
+단축키:
 
-- RMS reprojection error
-- valid image count
-- corner coverage heatmap
-- 결과 accept/warning label
+- `space`/`c`: 현재 유효한 ChArUco frame 캡처
+- `u`: 마지막 캡처 취소
+- `s`: 계산 후 YAML 저장
+- `q`/`esc`: 종료
 
-### 3. Snapshot
+### 4. `capture_sample`
 
-목적: extrinsic calibration에 쓸 좌/우 이미지와 LiDAR cloud를 동기화하여 저장합니다.
+목적: extrinsic calibration에 쓸 좌/우 이미지와 LiDAR cloud를 동기화하여 저장합니다. 기존 Snapshot 탭을 대체하는 CLI입니다.
 
 저장 포맷:
 
@@ -128,40 +147,35 @@ GUI 안에서 config를 수정하지 않습니다. 동아리원은 config 파일
 - point cloud: `.pcd`
 - metadata/index: `.yaml`
 
-### 4. Extrinsic Picker
+### 5. `extract_correspondences`
 
-목적: 이미지 2D 점과 LiDAR 3D 점을 클릭하여 correspondence pair를 만들고 `T_camera_optical_from_lidar`를 계산합니다.
+목적: 이미지 2D 점과 LiDAR 3D 점을 클릭하여 correspondence YAML을 만듭니다.
 
 이미지 picker:
 
-- wheel zoom
-- pan
-- crosshair/loupe
-- undo/redo
-- delete selected point
+- OpenCV 창
+- 좌클릭으로 point 추가
+- `u`로 undo
+- `q`/`esc`로 완료
 - point number 표시
 
 LiDAR picker:
 
-- Open3D 기반
-- 좌클릭 select
-- 우클릭 deselect
-- `+` / `-` 로 point size 1씩 조절
-- 선택한 단일 point 사용
-- pair table 표시
+- Open3D `VisualizerWithEditing`
+- shift + left click으로 point 선택
+- `q`/`esc`로 완료
 
-### 5. Projection Verify
+### 6. `extrinsic_calibrator`
 
-목적: 계산된 extrinsic으로 LiDAR point를 카메라 이미지에 투영하여 육안 검증합니다.
+목적: correspondence YAML과 intrinsic YAML을 읽고 `solvePnP`로 `T_camera_optical_from_lidar`를 계산합니다.
 
 출력:
 
-- overlay image 저장
-- overlay image ROS 2 topic 발행
-- selected pair reprojection error table
-- mean/median/max reprojection error 저장
+- `T_camera_optical_from_lidar`
+- legacy 호환 `extrinsic_matrix`
+- mean/max reprojection error
 
-### 6. FOV Simulator
+### 7. `fov_simulator`
 
 목적: 카메라 화각, 카메라 사이각, 차선폭, 30m 전방 신호등 스케일을 직관적으로 확인합니다.
 
@@ -256,45 +270,36 @@ outputs/
 - config 3개 로딩
 - raw/compressed image decode
 - PointCloud2 decode
-- ApproximateTimeSynchronizer 연결
-- GUI 기본 shell와 tab 구성
+- ApproximateTimeSynchronizer 연결은 sample capture CLI에서 사용
+- GUI 기본 shell은 live focus/FOV와 FOV simulator만 유지
 
 ### Phase 2. Focus/FOV tuner
 
 - ChArUco detection
 - focus objective function
-- live plot
-- approximate `fx/fy/FOV` estimator
+- V4L2/OpenCV direct capture
+- gamma/EMA 보정 focus score
 - FOV simulator tab
 
 ### Phase 3. Intrinsic calibration
 
-- live frame capture
+- ROS2/OpenCV 창 기반 live frame capture
 - pinhole/plumb_bob calibration
-- fisheye candidate calibration
-- RMS/count/coverage heatmap 표시
+- RMS/count/coverage heatmap 저장
 - camera_info 호환 YAML 저장
 
-### Phase 4. Snapshot storage
+### Phase 4. CLI sample storage
 
 - 좌/우 image + cloud synchronized capture
 - flat timestamp file 저장
 - PCD/YAML index 저장
 
-### Phase 5. Extrinsic picker
+### Phase 5. CLI extrinsic calibration
 
-- image picker
+- OpenCV image picker
 - Open3D point picker
-- correspondence pair table
 - solvePnP 기반 extrinsic 계산
 - YAML 저장
-
-### Phase 6. Projection verify
-
-- LiDAR point projection overlay
-- overlay image 저장
-- debug image topic 발행
-- selected point error table
 
 ---
 

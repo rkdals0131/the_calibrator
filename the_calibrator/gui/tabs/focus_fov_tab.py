@@ -1,11 +1,13 @@
-"""Live focus and approximate FOV tab."""
+"""Live V4L2 focus and capture-status tab."""
 
 from __future__ import annotations
 
+import time
+
+from PySide6.QtCore import QTimer
 from PySide6.QtWidgets import QGridLayout, QLabel, QWidget
 
 from the_calibrator.app.app_state import AppState
-from the_calibrator.calibration.focal_fov_estimator import fov_from_focal
 from the_calibrator.charuco.board import config_from_mapping, create_board
 from the_calibrator.charuco.detector import CharucoDetector
 from the_calibrator.charuco.quality import charuco_quality_metrics
@@ -13,10 +15,14 @@ from the_calibrator.focus.scorer import FocusScorer
 from the_calibrator.gui.widgets.image_view import ImageView
 from the_calibrator.gui.widgets.plot_widget import PlotWidget
 from the_calibrator.gui.widgets.status_panel import StatusPanel
+from the_calibrator.video.v4l2_capture import (
+    OpenCvV4L2Camera,
+    settings_from_config,
+)
 
 
 class FocusFovTab(QWidget):
-    """Show live images, focus scores, and FOV status."""
+    """Show live V4L2 images, focus scores, and negotiated capture settings."""
 
     def __init__(self, state: AppState) -> None:
         """Create the tab."""
@@ -25,8 +31,14 @@ class FocusFovTab(QWidget):
         weights = state.calibration_config.get('focus', {}).get('weights')
         self.left_scorer = FocusScorer(weights=weights)
         self.right_scorer = FocusScorer(weights=weights)
-        self.left_last_fov = None
-        self.right_last_fov = None
+        self.left_camera = self._open_camera('left')
+        self.right_camera = self._open_camera('right')
+        self.left_last_detection_at = 0.0
+        self.right_last_detection_at = 0.0
+        self.left_last_metrics: dict[str, float] = {}
+        self.right_last_metrics: dict[str, float] = {}
+        self.left_last_visible = False
+        self.right_last_visible = False
         board_config = config_from_mapping(state.calibration_config)
         self.expected_corners = (board_config.squares_x - 1) * (
             board_config.squares_y - 1
@@ -45,85 +57,70 @@ class FocusFovTab(QWidget):
         layout.addWidget(self.left_plot, 2, 0)
         layout.addWidget(self.right_plot, 2, 1)
         layout.addWidget(self.status, 3, 0, 1, 2)
+        self.timer = QTimer(self)
+        self.timer.timeout.connect(self.refresh)
+        self.timer.start(15)
+
+    def _open_camera(self, side: str) -> OpenCvV4L2Camera | None:
+        """Open a configured V4L2 camera and report failures in the status panel."""
+        try:
+            return OpenCvV4L2Camera(settings_from_config(self.state.sensors_config, side))
+        except RuntimeError as exc:
+            self.state.status[f'{side}_camera'] = str(exc)
+            return None
 
     def refresh(self) -> None:
-        """Refresh display from shared state."""
-        if self.state.last_left is not None:
-            left_image = self.state.last_left.image_bgr
-            detection = self.detector.detect(left_image)
-            metrics = charuco_quality_metrics(detection, self.expected_corners)
-            display = self.detector.draw(left_image, detection)
-            self.left_view.set_image(display)
-            score = self.left_scorer.score(left_image, metrics)
-            self.state.left_focus = score
-            self.left_plot.add_value(score.score)
-            self.status.set_status('Left focus', f'{score.score:.3f}')
-            self.status.set_status('Left ChArUco',
-                                   'visible' if detection.visible else 'not visible')
-            self.status.set_status('Left input encoding',
-                                   self.state.last_left.encoding)
-        if self.state.last_right is not None:
-            right_image = self.state.last_right.image_bgr
-            detection = self.detector.detect(right_image)
-            metrics = charuco_quality_metrics(detection, self.expected_corners)
-            display = self.detector.draw(right_image, detection)
-            self.right_view.set_image(display)
-            score = self.right_scorer.score(right_image, metrics)
-            self.state.right_focus = score
-            self.right_plot.add_value(score.score)
-            self.status.set_status('Right focus', f'{score.score:.3f}')
-            self.status.set_status('Right ChArUco',
-                                   'visible' if detection.visible else 'not visible')
-            self.status.set_status('Right input encoding',
-                                   self.state.last_right.encoding)
+        """Refresh display from V4L2 capture devices."""
+        self._refresh_side('left')
+        self._refresh_side('right')
         self.status.set_status('Internal format', 'bgr8')
-        self._refresh_fov_status()
-        if self.state.last_cloud is not None:
-            count = len(self.state.last_cloud.points_xyz)
-            self.status.set_status('Cloud', f'{count} pts in {self.state.last_cloud.frame_id}')
 
-    def _refresh_fov_status(self) -> None:
-        """Show FOV from CameraInfo when present, otherwise hold last values."""
-        self.left_last_fov = self._camera_info_fov(
-            self.state.left_info, self.state.last_left, self.left_last_fov
+    def _refresh_side(self, side: str) -> None:
+        """Read and score one camera side."""
+        camera = self.left_camera if side == 'left' else self.right_camera
+        view = self.left_view if side == 'left' else self.right_view
+        plot = self.left_plot if side == 'left' else self.right_plot
+        scorer = self.left_scorer if side == 'left' else self.right_scorer
+        if camera is None:
+            self.status.set_status(f'{side.title()} camera',
+                                   self.state.status.get(f'{side}_camera', 'not open'))
+            return
+        image = camera.read()
+        if image is None:
+            self.status.set_status(f'{side.title()} camera', 'read failed')
+            return
+        now = time.monotonic()
+        last_at_name = f'{side}_last_detection_at'
+        metrics_name = f'{side}_last_metrics'
+        visible_name = f'{side}_last_visible'
+        if now - getattr(self, last_at_name) >= 0.125:
+            detection = self.detector.detect(image)
+            setattr(self, metrics_name,
+                    charuco_quality_metrics(detection, self.expected_corners))
+            setattr(self, visible_name, detection.visible)
+            setattr(self, last_at_name, now)
+            display = self.detector.draw(image, detection)
+        else:
+            display = image
+        score = scorer.score(image, getattr(self, metrics_name))
+        plot.add_value(score.score)
+        view.set_image(display)
+        setattr(self.state, f'{side}_focus', score)
+        negotiated = camera.negotiated
+        self.status.set_status(f'{side.title()} focus', f'{score.score:.3f}')
+        self.status.set_status(
+            f'{side.title()} capture',
+            f'{negotiated.device} {negotiated.width}x{negotiated.height} '
+            f'@ {negotiated.fps:.1f} {negotiated.fourcc}',
         )
-        self.right_last_fov = self._camera_info_fov(
-            self.state.right_info, self.state.last_right, self.right_last_fov
+        self.status.set_status(
+            f'{side.title()} ChArUco',
+            'visible' if getattr(self, visible_name) else 'not visible',
         )
-        if self.left_last_fov is not None:
-            estimate = self.left_last_fov
-            self.status.set_status('Left fx/fy',
-                                   f'{estimate.fx_px:.1f}/{estimate.fy_px:.1f}')
-            self.status.set_status('Left HFOV/VFOV/DFOV',
-                                   f'{estimate.hfov_deg:.1f}/'
-                                   f'{estimate.vfov_deg:.1f}/'
-                                   f'{estimate.dfov_deg:.1f}')
-            self.status.set_status('Left FOV status', estimate.status)
-        if self.right_last_fov is not None:
-            estimate = self.right_last_fov
-            self.status.set_status('Right fx/fy',
-                                   f'{estimate.fx_px:.1f}/{estimate.fy_px:.1f}')
-            self.status.set_status('Right HFOV/VFOV/DFOV',
-                                   f'{estimate.hfov_deg:.1f}/'
-                                   f'{estimate.vfov_deg:.1f}/'
-                                   f'{estimate.dfov_deg:.1f}')
-            self.status.set_status('Right FOV status', estimate.status)
 
-    def _camera_info_fov(self, camera_info, image, last_estimate):
-        """Return live FOV from CameraInfo or a LAST_VALID held value."""
-        if camera_info is not None and len(camera_info.k) >= 6:
-            width = int(camera_info.width or (image.image_bgr.shape[1] if image else 800))
-            height = int(camera_info.height or (image.image_bgr.shape[0] if image else 600))
-            fx = float(camera_info.k[0])
-            fy = float(camera_info.k[4])
-            if fx > 0.0 and fy > 0.0:
-                return fov_from_focal(width, height, fx, fy, 'LIVE_CAMERA_INFO')
-        if last_estimate is not None:
-            return fov_from_focal(
-                int(image.image_bgr.shape[1] if image else 800),
-                int(image.image_bgr.shape[0] if image else 600),
-                last_estimate.fx_px,
-                last_estimate.fy_px,
-                'LAST_VALID',
-            )
-        return None
+    def close(self) -> None:
+        """Release camera handles."""
+        self.timer.stop()
+        for camera in (self.left_camera, self.right_camera):
+            if camera is not None:
+                camera.release()

@@ -1,1 +1,1 @@
-"""Offline camera and LiDAR calibration workstation package."""
+"""Offline camera and LiDAR calibration tool package."""

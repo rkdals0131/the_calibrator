@@ -2,34 +2,40 @@
 
 ## 1. Design goals
 
-`the_calibrator`는 ROS 2 Humble에서 동작하는 offline calibration workstation입니다. 핵심 목표는 다음과 같습니다.
+`the_calibrator`는 ROS 2 Humble에서 동작하는 offline calibration toolset입니다. 핵심 목표는 다음과 같습니다.
 
 1. 카메라 intrinsic calibration을 ChArUco 기반으로 수행한다.
-2. 수동 줌/포커스 렌즈 세팅 중 focus score와 approximate FOV를 실시간으로 보여준다.
+2. 수동 줌/포커스 렌즈 세팅 중 V4L2/OpenCV 기반 focus score를 실시간으로 보여준다.
 3. 좌/우 카메라 image와 Ouster LiDAR PointCloud2를 timestamp 기준으로 동기화해 저장한다.
-4. 저장된 snapshot에서 이미지 2D 점과 LiDAR 3D 점을 편하게 찍고 camera-LiDAR extrinsic을 계산한다.
-5. projection overlay를 통해 수치 error보다 육안 검증을 우선한다.
-6. Formula Student 차량 top-view와 차선/신호등 스케일 simulator로 카메라 배치 감을 제공한다.
+4. 저장된 sample에서 이미지 2D 점과 LiDAR 3D 점을 찍고 camera-LiDAR extrinsic을 계산한다.
+5. Formula Student 차량 top-view와 차선/신호등 스케일 simulator로 카메라 배치 감을 제공한다.
 
 ---
 
 ## 2. High-level architecture
 
-하나의 GUI 앱으로 제공하되 내부 모듈은 분리합니다.
+작업별 도구로 분리하고, GUI는 렌즈 세팅과 FOV simulator만 제공합니다.
 
 ```text
 ros2 launch the_calibrator calibrator_gui.launch.py
+ros2 run the_calibrator live_focus_fov
+ros2 run the_calibrator intrinsic_calibrator --camera left
+ros2 run the_calibrator capture_sample
+ros2 run the_calibrator extract_correspondences --camera left
+ros2 run the_calibrator extrinsic_calibrator --camera left
 ```
 
 내부 구조:
 
 ```text
-PySide6 GUI MainWindow
+Tool entry points
+├── PySide6 utility GUI
+│   ├── Live Focus / FOV
+│   └── FOV Simulator
 ├── ROS Bridge Worker
 │   ├── Image subscribers: raw or compressed
-│   ├── CameraInfo subscribers
 │   ├── PointCloud2 subscriber
-│   └── Approximate synchronizer
+│   └── Approximate synchronizer for capture_sample
 │
 ├── Calibration Core
 │   ├── ChArUco detector
@@ -46,16 +52,11 @@ PySide6 GUI MainWindow
 │   ├── yaml writer
 │   └── correspondence writer
 │
-└── GUI Tabs
-    ├── Live Focus / FOV
-    ├── Intrinsic
-    ├── Snapshot
-    ├── Extrinsic Picker
-    ├── Projection Verify
-    └── FOV Simulator
+└── Video Layer
+    └── OpenCV/V4L2 capture for live_focus_fov
 ```
 
-GUI는 하나로 유지하지만, 핵심 로직은 headless test가 가능하도록 GUI와 분리합니다.
+캘리브레이션 로직은 OpenCV/Open3D 창 기반 CLI에서 실행하고, 핵심 계산 로직은 headless test가 가능하도록 GUI와 분리합니다.
 
 ---
 
@@ -116,21 +117,24 @@ the_calibrator/
 │   │   ├── session.py
 │   │   ├── snapshot.py
 │   │   └── yaml_io.py
+│   ├── tools/
+│   │   ├── live_focus_fov.py
+│   │   ├── fov_simulator.py
+│   │   ├── intrinsic_calibrator.py
+│   │   ├── capture_sample.py
+│   │   ├── extract_correspondences.py
+│   │   └── extrinsic_calibrator.py
+│   ├── video/
+│   │   └── v4l2_capture.py
 │   ├── gui/
 │   │   ├── widgets/
 │   │   │   ├── image_view.py
 │   │   │   ├── plot_widget.py
-│   │   │   ├── point_table.py
 │   │   │   ├── top_view_widget.py
 │   │   │   └── status_panel.py
 │   │   ├── tabs/
 │   │   │   ├── focus_fov_tab.py
-│   │   │   ├── intrinsic_tab.py
-│   │   │   ├── snapshot_tab.py
-│   │   │   ├── extrinsic_picker_tab.py
-│   │   │   ├── projection_verify_tab.py
 │   │   │   └── fov_simulator_tab.py
-│   │   └── open3d_picker.py
 │   └── config/
 │       ├── schema.py
 │       └── loader.py

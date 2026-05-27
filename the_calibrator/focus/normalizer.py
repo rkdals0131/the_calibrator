@@ -9,10 +9,10 @@ import numpy as np
 
 
 class RollingPercentileNormalizer:
-    """Normalize named metrics using rolling p05/p95 robust min-max bounds."""
+    """Normalize named metrics using rolling robust min-max bounds."""
 
-    def __init__(self, window: int = 120, lower: float = 5.0,
-                 upper: float = 95.0) -> None:
+    def __init__(self, window: int = 120, lower: float = 10.0,
+                 upper: float = 99.5) -> None:
         """Create the normalizer."""
         self.window = int(window)
         self.lower = float(lower)
