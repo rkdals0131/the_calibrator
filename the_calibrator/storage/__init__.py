@@ -1,1 +1,1 @@
-"""Session, snapshot, and YAML storage helpers."""
+"""Calibration path and YAML storage helpers."""

@@ -36,26 +36,26 @@ source .venv/bin/activate
 현재 샘플 토픽은 다음과 같습니다.
 
 ```text
-/left/image_raw     sensor_msgs/msg/Image, 800x600, rgb8
-/right/image_raw    sensor_msgs/msg/Image, 800x600, rgb8
-/ouster/points      sensor_msgs/msg/PointCloud2, frame_id=os_lidar
+/perception/camera/left/source/image_raw     sensor_msgs/msg/Image, 1600x1200, bgr8
+/perception/camera/right/source/image_raw    sensor_msgs/msg/Image, 1600x1200, bgr8
+/ouster/points                               sensor_msgs/msg/PointCloud2, frame_id=os_lidar
 ```
 
 최종 네임스페이스는 아래 형태를 권장합니다.
 
 ```text
-/perception/camera/left/image_raw
-/perception/camera/left/image_raw/compressed
-/perception/camera/left/camera_info
+/perception/camera/left/source/image_raw
+/perception/camera/left/source/image_raw/compressed
+/perception/camera/left/source/camera_info
 
-/perception/camera/right/image_raw
-/perception/camera/right/image_raw/compressed
-/perception/camera/right/camera_info
+/perception/camera/right/source/image_raw
+/perception/camera/right/source/image_raw/compressed
+/perception/camera/right/source/camera_info
 
 /ouster/points
 ```
 
-`/perception/camera/image_raw/left`보다 `/perception/camera/left/image_raw`가 낫습니다. 한 카메라의 raw image, compressed image, camera_info가 같은 namespace 아래에 모이기 때문입니다.
+`/perception/camera/image_raw/left`보다 `/perception/camera/left/source/image_raw`가 낫습니다. 한 카메라의 raw image, compressed image, camera_info가 같은 namespace 아래에 모이기 때문입니다.
 
 ---
 
@@ -83,6 +83,7 @@ config/vehicle_view.yaml
 ```
 
 GUI 안에서 config를 수정하지 않습니다. 동아리원은 config 파일을 직접 수정한 뒤 launch하는 방식으로 사용합니다.
+`storage.root_dir`가 상대경로이면 실행한 shell 위치가 아니라 패키지 루트 기준으로 해석됩니다.
 
 ---
 
@@ -102,7 +103,7 @@ GUI는 이제 두 탭만 제공합니다.
 기본 설정:
 
 - `/dev/video0`, `/dev/video1`
-- 800x600
+- 1600x1200
 - MJPG
 - 60 FPS 요청
 - 실제 negotiated resolution/FPS/FOURCC 화면 표시
@@ -144,16 +145,15 @@ ROS image topic으로 강제로 실행하려면 `source:=ros`를 붙입니다.
 흐름:
 
 1. 선택한 카메라의 live image를 OpenCV 창에 표시합니다.
-2. `space`/`c`를 누르면 좌/우 이미지와 LiDAR cloud의 동기화 sample을 저장합니다.
+2. `space`/`c`를 누르면 좌/우 이미지와 LiDAR cloud의 동기화 sample을 메모리로 캡처합니다.
 3. 캡처 직후 같은 이미지에서 pixel point를 찍습니다.
 4. 이어서 Open3D 창에서 같은 순서로 LiDAR point를 찍습니다.
-5. 대응쌍은 같은 correspondence YAML 아래에 바로 누적 저장됩니다.
-6. 충분히 모이면 live 창에서 `s`를 눌러 현재 YAML로 solvePnP를 실행합니다.
+5. 충분히 모이면 live 창에서 `s`를 눌러 correspondence latest YAML과 extrinsic YAML을 저장합니다.
 
 Live 창 단축키:
 
 - `space`/`c`: synchronized sample 캡처 후 2D/3D point picking 시작
-- `s`: 현재 correspondence YAML로 extrinsic 계산 및 저장
+- `s`: 현재 대응점으로 correspondence latest 저장 후 extrinsic 계산 및 저장
 - `q`/`esc`: 종료
 
 Image picker:
@@ -174,17 +174,10 @@ LiDAR picker:
 
 출력:
 
-- sample PNG/PCD/YAML metadata
-- 누적 correspondence YAML
+- camera별 latest correspondence YAML (`[x, y, z, u, v]` rows)
 - `T_camera_optical_from_lidar`
 - legacy 호환 `extrinsic_matrix`
 - mean/max reprojection error
-
-이미 만들어 둔 correspondence YAML만 다시 풀고 싶으면:
-
-```bash
-ros2 launch the_calibrator extrinsic.launch.py camera:=left solve_only:=true
-```
 
 ### 5. `fov_simulator`
 
@@ -199,7 +192,7 @@ ros2 launch the_calibrator extrinsic.launch.py camera:=left solve_only:=true
 - 실제 스케일 lane width
 - 10m/20m/30m range arc
 - 30m 전방 신호등 geometry
-- 현재 HFOV에서 신호등이 800x600 이미지에서 대략 몇 픽셀로 보이는지
+- 현재 HFOV에서 신호등이 1600x1200 이미지에서 대략 몇 픽셀로 보이는지
 
 픽셀 크기 근사는 다음 공식을 사용합니다.
 
@@ -244,32 +237,16 @@ extrinsic 계산은 선택한 point cloud의 실제 `header.frame_id`를 source 
 
 ```text
 calib_data/
-  current/
-    index.yaml
-    000001_1779849365.300071_left.png
-    000001_1779849365.300071_right.png
-    000001_1779849365.300071_cloud.pcd
-    000001_1779849365.300071_meta.yaml
-
-outputs/
-  intrinsics/
-    left_camera_intrinsic.yaml
-    right_camera_intrinsic.yaml
-    left_camera_intrinsic_fisheye_candidate.yaml
-    right_camera_intrinsic_fisheye_candidate.yaml
-
-  extrinsics/
-    left_cam_from_os_lidar.yaml
-    right_cam_from_os_lidar.yaml
-    correspondence_left.yaml
-    correspondence_right.yaml
-
-  verification/
-    left_projection_000001.png
-    right_projection_000001.png
+  left_intrinsic_20260601_151530123456.yaml
+  right_intrinsic_20260601_151805654321.yaml
+  left_correspondences.yaml
+  right_correspondences.yaml
+  left_extrinsic_20260601_152030999999.yaml
+  right_extrinsic_20260601_152455111111.yaml
 ```
 
-`calib_data/current`는 마지막 작업 세션을 바로 보기 쉽게 하기 위한 폴더입니다. 안전을 위해 새 GUI launch 시 기존 `current`는 삭제하지 않고 `calib_data/archive/<timestamp>`로 옮기는 정책을 기본값으로 둡니다.
+기본 저장 위치는 패키지 루트 바로 아래 `calib_data/`입니다.
+Intrinsic/extrinsic 결과는 timestamp 파일로 남고, correspondence는 카메라별 latest 파일 하나만 덮어씁니다.
 
 ---
 
@@ -299,19 +276,13 @@ outputs/
 - RMS/count/coverage heatmap 저장
 - camera_info 호환 YAML 저장
 
-### Phase 4. Integrated sample storage
-
-- `extrinsic_calibrator` 안에서 좌/우 image + cloud synchronized capture
-- flat timestamp file 저장
-- PCD/YAML index 저장
-
-### Phase 5. Integrated extrinsic calibration
+### Phase 4. Integrated extrinsic calibration
 
 - live image preview
 - capture-to-pick workflow
 - OpenCV image picker with zoom/pan/undo/redo
 - Open3D point picker
-- correspondence YAML append
+- simple latest correspondence YAML 저장
 - solvePnP 기반 extrinsic 계산
 - YAML 저장
 

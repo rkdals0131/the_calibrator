@@ -1,1 +1,1 @@
-"""PointCloud2 decoding and PCD storage helpers."""
+"""PointCloud2 decoding helpers."""

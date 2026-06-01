@@ -6,43 +6,43 @@ ros:
 
 images:
   resolution:
-    width: 800
-    height: 600
+    width: 1600
+    height: 1200
   internal_color_order: bgr8
   image_transport: raw  # raw | compressed
 
   v4l2:
     left:
       device: /dev/video4
-      width: 800
-      height: 600
+      width: 1600
+      height: 1200
       fps: 60
       fourcc: MJPG
     right:
       device: /dev/video2
-      width: 800
-      height: 600
+      width: 1600
+      height: 1200
       fps: 60
       fourcc: MJPG
 
   left:
-    raw_topic: /left/image_raw
-    compressed_topic: /left/image_raw/compressed
-    camera_info_topic: /left/camera_info
+    raw_topic: /perception/camera/left/source/image_raw
+    compressed_topic: /perception/camera/left/source/image_raw/compressed
+    camera_info_topic: /perception/camera/left/source/camera_info
     optical_frame: left_cam_optical_frame
     qos:
-      reliability: reliable
+      reliability: best_effort
       durability: volatile
       history: keep_last
       depth: 10
 
   right:
-    raw_topic: /right/image_raw
-    compressed_topic: /right/image_raw/compressed
-    camera_info_topic: /right/camera_info
+    raw_topic: /perception/camera/right/source/image_raw
+    compressed_topic: /perception/camera/right/source/image_raw/compressed
+    camera_info_topic: /perception/camera/right/source/camera_info
     optical_frame: right_cam_optical_frame
     qos:
-      reliability: reliable
+      reliability: best_effort
       durability: volatile
       history: keep_last
       depth: 10
@@ -65,8 +65,4 @@ sync:
 
 storage:
   root_dir: calib_data
-  current_dir_name: current
-  archive_existing_current_on_start: true
-  image_format: png
-  cloud_format: pcd
   yaml_float_precision: 8

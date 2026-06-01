@@ -43,9 +43,7 @@ Tool entry points
 │   └── Projection engine
 │
 ├── Storage Layer
-│   ├── session/current manager
-│   ├── image writer
-│   ├── pcd writer
+│   ├── calibration path helper
 │   ├── yaml writer
 │   └── correspondence writer
 │
@@ -109,12 +107,10 @@ the_calibrator/
 │   │   └── projection.py
 │   ├── pointcloud/
 │   │   ├── pointcloud2_decode.py
-│   │   ├── pcd_io.py
 │   │   ├── filters.py
 │   │   └── board_plane.py
 │   ├── storage/
-│   │   ├── session.py
-│   │   ├── snapshot.py
+│   │   ├── calibration_paths.py
 │   │   └── yaml_io.py
 │   ├── tools/
 │   │   ├── live_focus_fov.py
@@ -181,18 +177,18 @@ the_calibrator/
 ### 5.1 Inputs
 
 ```text
-left_image_topic:  /perception/camera/left/image_raw
-right_image_topic: /perception/camera/right/image_raw
-left_info_topic:   /perception/camera/left/camera_info
-right_info_topic:  /perception/camera/right/camera_info
+left_image_topic:  /perception/camera/left/source/image_raw
+right_image_topic: /perception/camera/right/source/image_raw
+left_info_topic:   /perception/camera/left/source/camera_info
+right_info_topic:  /perception/camera/right/source/camera_info
 lidar_topic:       /ouster/points
 ```
 
 For current test data:
 
 ```text
-/left/image_raw
-/right/image_raw
+/perception/camera/left/source/image_raw
+/perception/camera/right/source/image_raw
 /ouster/points
 ```
 
@@ -202,14 +198,14 @@ For current test data:
 
 ```yaml
 image_transport: raw        # raw | compressed
-left_image_topic: /perception/camera/left/image_raw
+left_image_topic: /perception/camera/left/source/image_raw
 ```
 
 If `image_transport=compressed`, subscribe to:
 
 ```text
-/perception/camera/left/image_raw/compressed
-/perception/camera/right/image_raw/compressed
+/perception/camera/left/source/image_raw/compressed
+/perception/camera/right/source/image_raw/compressed
 ```
 
 Python implementation can directly subscribe to `sensor_msgs/msg/CompressedImage` and use `cv2.imdecode`. For raw `sensor_msgs/msg/Image`, use `cv_bridge` and normalize to OpenCV BGR internally.
@@ -382,50 +378,29 @@ RMS >= 1.0 px: CHECK AGAIN
 
 ## 9. Snapshot storage
 
-### 9.1 Session policy
+### 9.1 Storage policy
 
-Use a flat current session folder:
-
-```text
-calib_data/current/
-```
-
-On launch:
-
-- if empty: use as-is
-- if non-empty: archive to `calib_data/archive/<timestamp>/` unless config says `overwrite_current: true`
+- relative `storage.root_dir` values resolve under the package root
+- intrinsic/extrinsic results are timestamped YAML files under `calib_data/`
+- correspondence files are camera-specific latest YAML files and are overwritten
 
 ### 9.2 File naming
 
 ```text
-000001_1779849365.300071_left.png
-000001_1779849365.300071_right.png
-000001_1779849365.300071_cloud.pcd
-000001_1779849365.300071_meta.yaml
+left_intrinsic_20260601_151530123456.yaml
+right_intrinsic_20260601_151805654321.yaml
+left_correspondences.yaml
+right_correspondences.yaml
+left_extrinsic_20260601_152030999999.yaml
+right_extrinsic_20260601_152455111111.yaml
 ```
 
-`index.yaml` tracks all records.
-
-### 9.3 Metadata
+### 9.3 Correspondence YAML
 
 ```yaml
-id: 1
-sync_stamp_sec: 1779849365.300071
-left:
-  path: 000001_1779849365.300071_left.png
-  topic: /left/image_raw
-  frame_id: camera_c
-  stamp_sec: 1779849365.298419
-right:
-  path: 000001_1779849365.300071_right.png
-  topic: /right/image_raw
-  frame_id: camera_c
-  stamp_sec: 1779849365.282143
-cloud:
-  path: 000001_1779849365.300071_cloud.pcd
-  topic: /ouster/points
-  frame_id: os_lidar
-  stamp_sec: 1779849365.300071
+columns: [x, y, z, u, v]
+points:
+  - [3.210, -0.440, 0.720, 421.3, 233.8]
 ```
 
 ---
@@ -437,10 +412,7 @@ cloud:
 Each pair:
 
 ```yaml
-- id: 0
-  image_uv: [421.3, 233.8]
-  lidar_xyz: [3.210, -0.440, 0.720]
-  source: manual
+- [3.210, -0.440, 0.720, 421.3, 233.8]
 ```
 
 Minimum: 6 pairs.
@@ -495,7 +467,6 @@ Output:
 - mean/median/max reprojection error
 - number of correspondences
 - intrinsic file used
-- snapshot id used
 
 ---
 
@@ -568,7 +539,7 @@ fx = image_width / (2 * tan(HFOV / 2))
 object_px = fx * object_m / distance_m
 ```
 
-The simulator shows a mini 800x600 camera plane with the approximate traffic light footprint.
+The simulator shows a mini 1600x1200 camera plane with the approximate traffic light footprint.
 
 ---
 

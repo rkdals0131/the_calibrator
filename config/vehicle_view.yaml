@@ -24,8 +24,8 @@ traffic_light:
   housing_height_m: 0.45
 
 simulator:
-  image_width_px: 800
-  image_height_px: 600
+  image_width_px: 1600
+  image_height_px: 1200
   range_arcs_m: [10, 20, 30]
   sliders:
     hfov_min_deg: 40

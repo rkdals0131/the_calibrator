@@ -9,19 +9,33 @@ from datetime import datetime
 import os
 from pathlib import Path
 import sys
+import time
 
-if not os.environ.get('QT_QPA_FONTDIR'):
-    for _font_path in (
-        '/usr/share/fonts/truetype/dejavu',
-        '/usr/share/fonts/truetype/liberation2',
-        '/usr/share/fonts',
-    ):
+FONT_DIR_CANDIDATES = (
+    '/usr/share/fonts/truetype/dejavu',
+    '/usr/share/fonts/truetype/liberation2',
+    '/usr/share/fonts',
+)
+
+
+def _configure_qt_fonts() -> None:
+    """Point OpenCV Qt at an existing font directory when one is available."""
+    current = os.environ.get('QT_QPA_FONTDIR')
+    if current and Path(current).exists():
+        return
+    for _font_path in FONT_DIR_CANDIDATES:
         if Path(_font_path).exists():
             os.environ['QT_QPA_FONTDIR'] = _font_path
             break
+
+
+_configure_qt_fonts()
 os.environ.setdefault('QT_LOGGING_RULES', 'qt.qpa.fonts=false')
 
 import cv2  # noqa: E402
+
+_configure_qt_fonts()
+
 import rclpy
 from rclpy.node import Node
 from sensor_msgs.msg import CompressedImage, Image
@@ -39,11 +53,39 @@ from the_calibrator.ros.image_subscriber import (
     decode_raw_image,
 )
 from the_calibrator.ros.qos import qos_profile
+from the_calibrator.storage.calibration_paths import timestamped_calibration_path
 from the_calibrator.storage.yaml_io import write_yaml
 from the_calibrator.video.v4l2_capture import (
     OpenCvV4L2Camera,
     settings_from_config,
 )
+
+
+SAVE_KEY_COOLDOWN_SEC = 2.0
+EDIT_KEY_COOLDOWN_SEC = 0.2
+
+
+def _configure_stdout() -> None:
+    """Make launch-captured console logs visible as each line is printed."""
+    try:
+        sys.stdout.reconfigure(line_buffering=True)
+    except AttributeError:
+        pass
+
+
+def _console_log(message: str) -> None:
+    """Print one operator-facing log line without launch buffering delays."""
+    print(message, flush=True)
+
+
+def _key_allowed(key: int, key_state: dict[int, float]) -> bool:
+    """Return true when a key press is outside its repeat debounce window."""
+    now = time.monotonic()
+    cooldown = SAVE_KEY_COOLDOWN_SEC if key == ord('s') else EDIT_KEY_COOLDOWN_SEC
+    if now - key_state.get(key, 0.0) < cooldown:
+        return False
+    key_state[key] = now
+    return True
 
 
 class IntrinsicImageNode(Node):
@@ -60,9 +102,10 @@ class IntrinsicImageNode(Node):
         self.transport = transport
         self.latest_image = None
         self.latest_meta = {}
+        self.topic = camera_config.get(topic_key, f'/{camera}/image_raw')
         self.create_subscription(
             msg_type,
-            camera_config.get(topic_key, f'/{camera}/image_raw'),
+            self.topic,
             self._callback,
             qos_profile(camera_config.get('qos', {})),
         )
@@ -86,7 +129,7 @@ def _parse_args(argv: list[str]) -> argparse.Namespace:
     """Parse command-line arguments."""
     parser = argparse.ArgumentParser()
     parser.add_argument('--camera', choices=['left', 'right'], default='left')
-    parser.add_argument('--source', choices=['v4l2', 'ros'], default='v4l2')
+    parser.add_argument('--source', choices=['v4l2', 'ros'], default='ros')
     parser.add_argument('--sensors-config', default=None)
     parser.add_argument('--calibration-config', default=None)
     parser.add_argument('--output', default=None)
@@ -102,10 +145,7 @@ def _parse_args(argv: list[str]) -> argparse.Namespace:
 
 def _default_output(sensors_config: dict, camera: str) -> Path:
     """Return the default intrinsic output path."""
-    storage = sensors_config.get('storage', {})
-    root = Path(storage.get('root_dir', 'calib_data'))
-    current = storage.get('current_dir_name', 'current')
-    return root / str(current) / f'{camera}_intrinsic.yaml'
+    return timestamped_calibration_path(sensors_config, camera, 'intrinsic')
 
 
 def _overlay(image, camera: str, count: int, visible: bool):
@@ -155,9 +195,15 @@ def _save(args: argparse.Namespace, sensors_config: dict, calibration_config: di
 
 def _handle_key(args: argparse.Namespace, configs, board, frame,
                 detection, all_corners: list, all_ids: list,
-                image_size: tuple[int, int] | None, logger) -> tuple[bool, object]:
+                image_size: tuple[int, int] | None, logger,
+                key_state: dict[int, float]) -> tuple[bool, object]:
     """Handle OpenCV keyboard shortcuts for intrinsic capture."""
-    key = cv2.waitKey(1) & 0xFF
+    raw_key = cv2.waitKey(1)
+    if raw_key < 0:
+        return False, image_size
+    key = raw_key & 0xFF
+    if not _key_allowed(key, key_state):
+        return False, image_size
     if key in (ord(' '), ord('c'), 13):
         if detection.visible and detection.charuco_corners is not None:
             all_corners.append(detection.charuco_corners.copy())
@@ -175,6 +221,7 @@ def _handle_key(args: argparse.Namespace, configs, board, frame,
             logger('No valid ChArUco captures yet')
         else:
             try:
+                logger('Solving intrinsic calibration...')
                 path = _save(args, configs.sensors, configs.calibration,
                              board, all_corners, all_ids, image_size)
                 logger(f'Intrinsic calibration saved to {path}')
@@ -194,18 +241,20 @@ def _run_v4l2(args: argparse.Namespace, configs, board, detector) -> int:
     negotiated = camera.negotiated
     print(
         f'Opened {negotiated.device}: {negotiated.width}x{negotiated.height} '
-        f'@ {negotiated.fps:.1f} {negotiated.fourcc}'
+        f'@ {negotiated.fps:.1f} {negotiated.fourcc}',
+        flush=True,
     )
     window = f'the_calibrator {args.camera} intrinsic'
     cv2.namedWindow(window, cv2.WINDOW_NORMAL)
     all_corners = []
     all_ids = []
     image_size = None
+    key_state = {}
     try:
         while True:
             frame = camera.read()
             if frame is None:
-                print('Camera read failed')
+                _console_log('Camera read failed')
                 key = cv2.waitKey(1) & 0xFF
                 if key in (27, ord('q')):
                     return 1
@@ -216,7 +265,7 @@ def _run_v4l2(args: argparse.Namespace, configs, board, detector) -> int:
                                         detection.visible))
             done, image_size = _handle_key(
                 args, configs, board, frame, detection, all_corners, all_ids,
-                image_size, print,
+                image_size, _console_log, key_state,
             )
             if done:
                 return 0
@@ -229,11 +278,15 @@ def _run_ros(args: argparse.Namespace, configs, board, detector) -> int:
     """Run intrinsic calibration from a ROS image topic."""
     rclpy.init(args=None)
     node = IntrinsicImageNode(configs.sensors, args.camera)
+    node.get_logger().info(
+        f'Subscribing to {args.camera} {node.transport} image topic: {node.topic}'
+    )
     window = f'the_calibrator {args.camera} intrinsic'
     cv2.namedWindow(window, cv2.WINDOW_NORMAL)
     all_corners = []
     all_ids = []
     image_size = None
+    key_state = {}
     try:
         while rclpy.ok():
             rclpy.spin_once(node, timeout_sec=0.001)
@@ -249,7 +302,7 @@ def _run_ros(args: argparse.Namespace, configs, board, detector) -> int:
                                         detection.visible))
             done, image_size = _handle_key(
                 args, configs, board, frame, detection, all_corners, all_ids,
-                image_size, node.get_logger().info,
+                image_size, node.get_logger().info, key_state,
             )
             if done:
                 return 0
@@ -263,6 +316,7 @@ def _run_ros(args: argparse.Namespace, configs, board, detector) -> int:
 
 def main(argv: list[str] | None = None) -> int:
     """Run the live ChArUco intrinsic calibration workflow."""
+    _configure_stdout()
     args = _parse_args(list(sys.argv[1:] if argv is None else argv))
     configs = load_config_set(args.sensors_config, args.calibration_config)
     board_config = config_from_mapping(configs.calibration)

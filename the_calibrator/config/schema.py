@@ -17,8 +17,8 @@ class ImageSize:
 def image_size(sensors: dict[str, Any]) -> ImageSize:
     """Extract the fixed vehicle image size from sensors config."""
     resolution = sensors.get('images', {}).get('resolution', {})
-    return ImageSize(width=int(resolution.get('width', 800)),
-                     height=int(resolution.get('height', 600)))
+    return ImageSize(width=int(resolution.get('width', 1600)),
+                     height=int(resolution.get('height', 1200)))
 
 
 def storage_root(sensors: dict[str, Any]) -> str:

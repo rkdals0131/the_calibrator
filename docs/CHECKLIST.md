@@ -61,15 +61,11 @@
 - [x] Save camera_info-compatible YAML
 - [x] Save candidate fisheye report YAML
 
-## Phase 6 — Snapshot storage
+## Phase 6 — Synchronized capture
 
-- [x] Implement current/archive session policy
-- [x] Save left image PNG
-- [x] Save right image PNG
-- [x] Save cloud PCD
-- [x] Save per-snapshot meta YAML
-- [x] Save/update index YAML
-- [x] Reload saved snapshot in GUI
+- [x] Capture synchronized left/right/cloud sample on demand
+- [x] Keep captured sample in memory for point picking
+- [x] Avoid persistent sample PNG/PCD/meta/index storage
 
 ## Phase 7 — Extrinsic picker
 
@@ -79,8 +75,8 @@
 - [x] Open3D cloud viewer
 - [x] Point size `+`/`-`
 - [x] Left click select, right click deselect
-- [x] Save correspondence table
-- [x] Load correspondence table
+- [x] Save simple latest correspondence table
+- [x] Load simple latest correspondence table
 - [x] Solve PnP with 6+ pairs
 - [x] Save `T_camera_optical_from_lidar` YAML
 
@@ -105,7 +101,7 @@
 - [x] Add HFOV sliders
 - [x] Add traffic light at 30m
 - [x] Compute traffic light pixel estimate
-- [x] Draw mini 800x600 camera plane
+- [x] Draw mini 1600x1200 camera plane
 
 ## Phase 10 — Documentation and QA
 
@@ -115,7 +111,7 @@
 - [x] Topic convention doc complete
 - [x] Formula doc complete
 - [x] Coordinate convention doc complete
-- [x] Test with `/left/image_raw`, `/right/image_raw`, `/ouster/points`
+- [x] Test with `/perception/camera/left/source/image_raw`, `/perception/camera/right/source/image_raw`, `/ouster/points`
 - [x] Test with compressed image topics
 - [x] Test saved data reload
 - [x] Test projection overlay topic in RViz/image viewer
@@ -128,9 +124,8 @@
 - Additional system ament flake8/pep257 check completed with 2 passed.
 - `ros2 launch the_calibrator focus.launch.py --show-args` resolves launch arguments.
 - `QT_QPA_PLATFORM=offscreen ros2 launch the_calibrator focus.launch.py` runs for a 5s smoke window without traceback.
-- Raw and compressed image topic paths, PointCloud2 sync, snapshot reload, extrinsic solve, and projection topic publishing are covered by synthetic tests.
-- Live ROS graph check received synchronized `/left/image_raw`, `/right/image_raw`, and `/ouster/points`: left/right `(600, 800, 3)` `rgb8`, cloud `os_lidar`.
-- Live compressed transport check received synchronized `/left/image_raw/compressed`, `/right/image_raw/compressed`, and `/ouster/points`: left/right `(600, 800, 3)` `compressed`, cloud `os_lidar`.
+- Raw and compressed image topic paths, PointCloud2 sync, extrinsic solve, simple correspondence storage, and projection topic publishing are covered by synthetic tests.
+- Live ROS graph check received synchronized `/perception/camera/left/source/image_raw`, `/perception/camera/right/source/image_raw`, and `/ouster/points`: left/right `(1200, 1600, 3)` `bgr8`, cloud `os_lidar`.
 
 ## Remaining hardware validation
 

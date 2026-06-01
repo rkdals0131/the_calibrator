@@ -20,6 +20,12 @@ class ConfigSet:
     calibration: dict[str, Any]
     vehicle_view: dict[str, Any]
     package_share: Path
+    package_root: Path
+
+
+def _package_root_dir() -> Path:
+    """Return the source package root that owns config and calib_data."""
+    return Path(__file__).resolve().parents[2]
 
 
 def _package_share_dir() -> Path:
@@ -41,6 +47,16 @@ def _load_yaml(path: Path) -> dict[str, Any]:
     return data
 
 
+def _resolve_storage_root(sensors: dict[str, Any], package_root: Path) -> dict[str, Any]:
+    """Resolve relative calibration storage paths under the package root."""
+    storage = sensors.setdefault('storage', {})
+    root = Path(storage.get('root_dir', 'calib_data'))
+    if not root.is_absolute():
+        root = package_root / root
+    storage['root_dir'] = str(root)
+    return sensors
+
+
 def load_config_set(
     sensors_path: str | Path | None = None,
     calibration_path: str | Path | None = None,
@@ -48,6 +64,7 @@ def load_config_set(
 ) -> ConfigSet:
     """Load the sensors, calibration, and vehicle-view config files."""
     share = _package_share_dir()
+    package_root = _package_root_dir()
     config_dir = share / 'config'
     sensors_file = Path(sensors_path) if sensors_path else config_dir / 'sensors.yaml'
     calibration_file = (
@@ -56,11 +73,13 @@ def load_config_set(
     vehicle_view_file = (
         Path(vehicle_view_path) if vehicle_view_path else config_dir / 'vehicle_view.yaml'
     )
+    sensors = _resolve_storage_root(_load_yaml(sensors_file), package_root)
     return ConfigSet(
-        sensors=_load_yaml(sensors_file),
+        sensors=sensors,
         calibration=_load_yaml(calibration_file),
         vehicle_view=_load_yaml(vehicle_view_file),
         package_share=share,
+        package_root=package_root,
     )
 
 

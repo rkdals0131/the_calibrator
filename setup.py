@@ -34,6 +34,7 @@ setup(
             'fov_simulator = the_calibrator.tools.fov_simulator:main',
             'intrinsic_calibrator = the_calibrator.tools.intrinsic_calibrator:main',
             'extrinsic_calibrator = the_calibrator.tools.extrinsic_calibrator:main',
+            'projection_debugger = the_calibrator.tools.projection_debugger:main',
         ],
     },
 )

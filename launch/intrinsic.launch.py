@@ -46,8 +46,8 @@ def _intrinsic_node(context):
 def generate_launch_description():
     """Create the ROS 2 launch description."""
     return LaunchDescription([
-        DeclareLaunchArgument('camera', default_value='left'),
-        DeclareLaunchArgument('source', default_value='v4l2'),
+        DeclareLaunchArgument('camera', default_value='left'),  # left | right
+        DeclareLaunchArgument('source', default_value='ros'),  # ros | v4l2
         DeclareLaunchArgument('sensors_config', default_value=''),
         DeclareLaunchArgument('calibration_config', default_value=''),
         DeclareLaunchArgument('output', default_value=''),

@@ -90,11 +90,11 @@ class TopViewWidget(QWidget):
         painter.drawPolygon([origin, p1, p2])
 
     def _draw_camera_plane(self, painter: QPainter) -> None:
-        """Draw a mini 800x600 camera plane and traffic-light footprint."""
+        """Draw a mini camera plane and traffic-light footprint."""
         simulator = self.config.get('simulator', {})
         light = self.config.get('traffic_light', {})
-        image_w = int(simulator.get('image_width_px', 800))
-        image_h = int(simulator.get('image_height_px', 600))
+        image_w = int(simulator.get('image_width_px', 1600))
+        image_h = int(simulator.get('image_height_px', 1200))
         plane_w = min(180.0, self.width() * 0.28)
         plane_h = plane_w * image_h / max(image_w, 1)
         rect = QRectF(self.width() - plane_w - 16.0, 16.0, plane_w, plane_h)

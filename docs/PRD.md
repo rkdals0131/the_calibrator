@@ -33,20 +33,20 @@ Primary users:
 Default current test topics:
 
 ```text
-/left/image_raw
-/right/image_raw
+/perception/camera/left/source/image_raw
+/perception/camera/right/source/image_raw
 /ouster/points
 ```
 
 Long-term recommended topics:
 
 ```text
-/perception/camera/left/image_raw
-/perception/camera/left/image_raw/compressed
-/perception/camera/left/camera_info
-/perception/camera/right/image_raw
-/perception/camera/right/image_raw/compressed
-/perception/camera/right/camera_info
+/perception/camera/left/source/image_raw
+/perception/camera/left/source/image_raw/compressed
+/perception/camera/left/source/camera_info
+/perception/camera/right/source/image_raw
+/perception/camera/right/source/image_raw/compressed
+/perception/camera/right/source/camera_info
 /ouster/points
 ```
 
@@ -54,7 +54,7 @@ Long-term recommended topics:
 
 - Primary workflow assumes two front cameras: left and right.
 - Single-camera operation should still be possible by disabling one camera in config.
-- Resolution fixed to 800x600 for this vehicle.
+- Resolution fixed to 1600x1200 for this vehicle.
 - Raw `rgb8` input and future compressed MJPEG/JPEG-like transport must both be supported.
 - Internally normalize images to OpenCV BGR.
 
@@ -86,7 +86,7 @@ Exact dictionary count: DICT_5X5_50 / 100 / 250 / 1000
 ### R6. Focus/FOV tuning
 
 - Run through V4L2/OpenCV direct camera capture, not ROS image topics.
-- Request 800x600 and 60 FPS or higher when supported by the camera.
+- Request 1600x1200 and 60 FPS or higher when supported by the camera.
 - Show live focus score, higher is better.
 - Show time plot.
 - Use image-only metrics when ChArUco is not visible.
@@ -107,29 +107,25 @@ Exact dictionary count: DICT_5X5_50 / 100 / 250 / 1000
   - RMS 0.5-1.0 px: usable
   - RMS > 1.0 px: check again
 
-### R8. Snapshot storage
+### R8. Synchronized capture
 
 - No GUI snapshot tab.
 - Synchronized sample capture is part of `ros2 launch the_calibrator extrinsic.launch.py`.
-- Store synchronized left image, right image, and LiDAR cloud.
+- Keep synchronized left image, right image, and LiDAR cloud only in memory while picking.
 - Use approximate time synchronization.
-- Store images as PNG by default.
-- Store LiDAR as PCD.
-- Store metadata and index as YAML.
-- Use a flat current session folder.
+- Do not persist sample PNG/PCD/meta/index files.
 
 ### R9. Extrinsic calibration
 
-- One interactive OpenCV/Open3D tool handles live image preview, sample capture, point picking, YAML append, and solve.
+- One interactive OpenCV/Open3D tool handles live image preview, sample capture, point picking, correspondence latest save, and solve.
 - Manual 2D image point ↔ 3D LiDAR point correspondence.
 - Minimum 6 pairs, recommend 10+.
 - Allow ChArUco points and arbitrary environmental points.
 - Use Open3D for point cloud picker.
 - Single point selection, no cluster average in MVP.
 - Support image-point undo/redo, wheel zoom, and drag pan.
-- Save each captured sample's correspondences immediately under one YAML.
+- Save camera-specific latest correspondences as `[x, y, z, u, v]` rows.
 - Show point numbers clearly.
-- Save correspondences.
 - Save primary transform from LiDAR frame to camera optical frame.
 
 ### R10. Projection verification
@@ -147,7 +143,7 @@ Exact dictionary count: DICT_5X5_50 / 100 / 250 / 1000
 - Camera baseline fixed default 0.08m.
 - HFOV and yaw sliders.
 - 30m traffic light object in scale.
-- Approximate traffic light pixel footprint on 800x600 image.
+- Approximate traffic light pixel footprint on 1600x1200 image.
 
 ---
 
@@ -172,7 +168,7 @@ A build is considered usable when:
 - Focus score increases/decreases sensibly as the focus ring is swept.
 - ChArUco board is detected with the configured board parameters.
 - Intrinsic calibration produces a camera_info-compatible YAML.
-- Snapshot button saves left image, right image, cloud PCD, and YAML metadata.
+- Extrinsic capture keeps synchronized image/cloud samples in memory without raw file persistence.
 - Extrinsic picker can create at least 6 correspondence pairs.
 - Extrinsic solver saves a transform YAML.
 - Projection overlay image is saved and published as a ROS 2 image topic.

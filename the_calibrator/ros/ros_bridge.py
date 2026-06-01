@@ -52,11 +52,11 @@ class RosBridge(Node):
         right_msg = CompressedImage if transport == 'compressed' else Image
         left_topic = left_cfg.get(
             'compressed_topic' if transport == 'compressed' else 'raw_topic',
-            '/left/image_raw',
+            '/perception/camera/left/source/image_raw',
         )
         right_topic = right_cfg.get(
             'compressed_topic' if transport == 'compressed' else 'raw_topic',
-            '/right/image_raw',
+            '/perception/camera/right/source/image_raw',
         )
         lidar_topic = lidar.get('points_topic', '/ouster/points')
         self.left_sub = message_filters.Subscriber(
@@ -95,13 +95,19 @@ class RosBridge(Node):
         self.synchronizer.registerCallback(self._sync_callback)
         self.create_subscription(
             CameraInfo,
-            left_cfg.get('camera_info_topic', '/left/camera_info'),
+            left_cfg.get(
+                'camera_info_topic',
+                '/perception/camera/left/source/camera_info',
+            ),
             lambda msg: setattr(self, 'left_info', msg),
             qos_profile(left_cfg.get('qos', {})),
         )
         self.create_subscription(
             CameraInfo,
-            right_cfg.get('camera_info_topic', '/right/camera_info'),
+            right_cfg.get(
+                'camera_info_topic',
+                '/perception/camera/right/source/camera_info',
+            ),
             lambda msg: setattr(self, 'right_info', msg),
             qos_profile(right_cfg.get('qos', {})),
         )

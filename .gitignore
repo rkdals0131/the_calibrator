@@ -20,7 +20,8 @@ env/
 dist/
 *.egg
 
-calib_data/
+calib_data/*
+!calib_data/.gitkeep
 outputs/
 *.bag
 *.db3

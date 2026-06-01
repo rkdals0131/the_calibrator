@@ -14,8 +14,8 @@ class CaptureSettings:
     """Requested camera settings."""
 
     device: str
-    width: int = 800
-    height: int = 600
+    width: int = 1600
+    height: int = 1200
     fps: float = 60.0
     fourcc: str = 'MJPG'
 
@@ -77,8 +77,12 @@ def settings_from_config(config: dict[str, Any], side: str,
         side_config.update({k: v for k, v in overrides.items() if v is not None})
     return CaptureSettings(
         device=str(side_config.get('device', f'/dev/video{0 if side == "left" else 1}')),
-        width=int(side_config.get('width', images.get('resolution', {}).get('width', 800))),
-        height=int(side_config.get('height', images.get('resolution', {}).get('height', 600))),
+        width=int(side_config.get(
+            'width', images.get('resolution', {}).get('width', 1600)
+        )),
+        height=int(side_config.get(
+            'height', images.get('resolution', {}).get('height', 1200)
+        )),
         fps=float(side_config.get('fps', 60)),
         fourcc=str(side_config.get('fourcc', 'MJPG')),
     )

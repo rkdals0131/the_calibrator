@@ -16,8 +16,10 @@ class ProjectionPublisher:
         self._bridge = CvBridge()
         self._publisher = node.create_publisher(Image, topic, 10)
 
-    def publish(self, image_bgr: Any, frame_id: str = '') -> None:
+    def publish(self, image_bgr: Any, frame_id: str = '', stamp: Any = None) -> None:
         """Publish a BGR OpenCV image."""
         msg = self._bridge.cv2_to_imgmsg(image_bgr, encoding='bgr8')
         msg.header.frame_id = frame_id
+        if stamp is not None:
+            msg.header.stamp = stamp
         self._publisher.publish(msg)
