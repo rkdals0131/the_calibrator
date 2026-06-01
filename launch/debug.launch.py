@@ -18,35 +18,46 @@ def _append_optional(context, arguments: list[str], launch_name: str,
 
 
 def _debug_node(context):
-    arguments = [
-        '--camera', _launch_value(context, 'camera'),
-        '--max-points', _launch_value(context, 'max_points'),
-        '--publish-hz', _launch_value(context, 'publish_hz'),
-        '--point-radius', _launch_value(context, 'point_radius'),
-    ]
-    _append_optional(context, arguments, 'sensors_config', '--sensors-config')
-    _append_optional(context, arguments, 'calibration_config', '--calibration-config')
-    _append_optional(context, arguments, 'intrinsic', '--intrinsic')
-    _append_optional(context, arguments, 'extrinsic', '--extrinsic')
-    _append_optional(context, arguments, 'output_topic', '--output-topic')
-    _append_optional(context, arguments, 'min_depth_m', '--min-depth-m')
-    _append_optional(context, arguments, 'queue_size', '--queue-size')
-    _append_optional(context, arguments, 'slop_sec', '--slop-sec')
-    return [
-        Node(
-            package='the_calibrator',
-            executable='projection_debugger',
-            name='the_calibrator_projection_debug',
-            output='screen',
-            arguments=arguments,
+    selected_camera = _launch_value(context, 'camera')
+    cameras = ('left', 'right') if selected_camera == 'both' else (selected_camera,)
+    nodes = []
+    for camera in cameras:
+        arguments = [
+            '--camera', camera,
+            '--max-points', _launch_value(context, 'max_points'),
+            '--publish-hz', _launch_value(context, 'publish_hz'),
+            '--point-radius', _launch_value(context, 'point_radius'),
+        ]
+        _append_optional(context, arguments, 'sensors_config', '--sensors-config')
+        _append_optional(context, arguments, 'calibration_config',
+                         '--calibration-config')
+        if selected_camera != 'both':
+            _append_optional(context, arguments, 'intrinsic', '--intrinsic')
+            _append_optional(context, arguments, 'extrinsic', '--extrinsic')
+            _append_optional(context, arguments, 'output_topic', '--output-topic')
+        _append_optional(context, arguments, 'min_depth_m', '--min-depth-m')
+        _append_optional(context, arguments, 'queue_size', '--queue-size')
+        _append_optional(context, arguments, 'slop_sec', '--slop-sec')
+        nodes.append(
+            Node(
+                package='the_calibrator',
+                executable='projection_debugger',
+                name=f'the_calibrator_projection_debug_{camera}',
+                output='screen',
+                arguments=arguments,
+            )
         )
-    ]
+    return nodes
 
 
 def generate_launch_description():
     """Create the ROS 2 launch description."""
     return LaunchDescription([
-        DeclareLaunchArgument('camera', default_value='left'),  # left | right
+        DeclareLaunchArgument(
+            'camera',
+            default_value='both',
+            choices=['left', 'right', 'both'],
+        ),
         DeclareLaunchArgument('sensors_config', default_value=''),
         DeclareLaunchArgument('calibration_config', default_value=''),
         DeclareLaunchArgument('intrinsic', default_value=''),
@@ -54,8 +65,8 @@ def generate_launch_description():
         DeclareLaunchArgument('output_topic', default_value=''),
         DeclareLaunchArgument('min_depth_m', default_value=''),
         DeclareLaunchArgument('max_points', default_value='30000'),
-        DeclareLaunchArgument('publish_hz', default_value='3.0'),
-        DeclareLaunchArgument('point_radius', default_value='2'),
+        DeclareLaunchArgument('publish_hz', default_value='20.0'),
+        DeclareLaunchArgument('point_radius', default_value='4'),
         DeclareLaunchArgument('queue_size', default_value='5'),
         DeclareLaunchArgument('slop_sec', default_value=''),
         OpaqueFunction(function=_debug_node),

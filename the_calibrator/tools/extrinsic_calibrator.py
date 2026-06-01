@@ -70,6 +70,10 @@ from the_calibrator.storage.calibration_paths import (
     timestamped_calibration_path,
 )
 from the_calibrator.storage.yaml_io import read_yaml, write_yaml
+from the_calibrator.video.v4l2_capture import (
+    OpenCvV4L2Camera,
+    settings_from_config,
+)
 
 
 @dataclass(frozen=True)
@@ -177,6 +181,32 @@ class _DecodedSync:
     cloud: object
 
 
+class LatestCloudNode(Node):
+    """Store the latest LiDAR cloud for V4L2 camera capture mode."""
+
+    def __init__(self, sensors_config: dict) -> None:
+        """Subscribe to the configured point cloud topic."""
+        super().__init__('the_calibrator_extrinsic_cloud')
+        lidar = sensors_config.get('lidar', {})
+        self.latest_cloud_msg = None
+        self.create_subscription(
+            PointCloud2,
+            lidar.get('points_topic', '/ouster/points'),
+            self._cloud_callback,
+            qos_profile(lidar.get('qos', {})),
+        )
+
+    def _cloud_callback(self, msg: PointCloud2) -> None:
+        """Store the latest raw point cloud message."""
+        self.latest_cloud_msg = msg
+
+    def decoded_cloud(self):
+        """Decode the latest cloud only when the operator captures."""
+        if self.latest_cloud_msg is None:
+            return None
+        return decode_pointcloud2(self.latest_cloud_msg)
+
+
 def _decode_image_message(msg):
     if isinstance(msg, CompressedImage):
         return decode_compressed_image(msg)
@@ -201,13 +231,34 @@ def _parse_args(argv: list[str]) -> argparse.Namespace:
     """Parse command-line arguments."""
     parser = argparse.ArgumentParser()
     parser.add_argument('--camera', choices=['left', 'right'], default='left')
+    parser.add_argument('--source', choices=['ros', 'v4l2'], default='ros')
     parser.add_argument('--sensors-config', default=None)
     parser.add_argument('--intrinsic', default=None)
     parser.add_argument('--output', default=None)
     parser.add_argument('--min-correspondences', type=int, default=6)
     parser.add_argument('--timeout-sec', type=float, default=30.0)
+    parser.add_argument('--device', default=None)
+    parser.add_argument('--width', type=int, default=None)
+    parser.add_argument('--height', type=int, default=None)
+    parser.add_argument('--fps', type=float, default=None)
+    parser.add_argument('--fourcc', default=None)
+    parser.add_argument('--exposure', type=int, default=None)
+    parser.add_argument('--gain', type=int, default=None)
     args, _unknown = parser.parse_known_args(argv)
     return args
+
+
+def _v4l2_overrides(args: argparse.Namespace) -> dict[str, object]:
+    """Return V4L2 setting overrides from command-line args."""
+    return {
+        'device': args.device,
+        'width': args.width,
+        'height': args.height,
+        'fps': args.fps,
+        'fourcc': args.fourcc,
+        'exposure': args.exposure,
+        'gain': args.gain,
+    }
 
 
 def _sync_stamp(sample) -> float:
@@ -689,7 +740,7 @@ def _overlay(image: np.ndarray, camera: str, correspondence_count: int) -> np.nd
 
 
 def _interactive(args: argparse.Namespace, sensors_config: dict) -> int:
-    """Run live capture, correspondence picking, and optional solving."""
+    """Run ROS live capture, correspondence picking, and optional solving."""
     correspondences_path = latest_correspondence_path(sensors_config, args.camera)
     correspondences: list[Correspondence] = []
     rclpy.init(args=None)
@@ -794,11 +845,112 @@ def _interactive(args: argparse.Namespace, sensors_config: dict) -> int:
             rclpy.shutdown()
 
 
+def _interactive_v4l2(args: argparse.Namespace, sensors_config: dict) -> int:
+    """Run direct V4L2 image capture with the latest ROS LiDAR cloud."""
+    correspondences_path = latest_correspondence_path(sensors_config, args.camera)
+    correspondences: list[Correspondence] = []
+    settings = settings_from_config(
+        sensors_config, args.camera, _v4l2_overrides(args)
+    )
+    camera = OpenCvV4L2Camera(settings)
+    negotiated = camera.negotiated
+    print(
+        f'Opened {negotiated.device}: {negotiated.width}x{negotiated.height} '
+        f'@ {negotiated.fps:.1f} {negotiated.fourcc}',
+        flush=True,
+    )
+    rclpy.init(args=None)
+    node = LatestCloudNode(sensors_config)
+    window = f'the_calibrator {args.camera} extrinsic'
+    cv2.namedWindow(window, cv2.WINDOW_NORMAL)
+    last_cloud_stamp = None
+    try:
+        while rclpy.ok():
+            rclpy.spin_once(node, timeout_sec=0.001)
+            frame = camera.read()
+            if frame is None:
+                node.get_logger().error('Camera read failed')
+                key = cv2.waitKey(1) & 0xFF
+                if key in (27, ord('q')):
+                    return 1
+                continue
+            cv2.imshow(window, _overlay(frame, args.camera, len(correspondences)))
+            key = cv2.waitKey(1) & 0xFF
+            if key in (27, ord('q')):
+                return 0
+            if key == ord('s'):
+                try:
+                    _write_correspondences(correspondences_path, correspondences)
+                    path = _solve(args, sensors_config, correspondences)
+                    node.get_logger().info(f'Extrinsic calibration saved to {path}')
+                    node.get_logger().info(
+                        f'Correspondences saved to {correspondences_path}'
+                    )
+                except Exception as exc:
+                    node.get_logger().error(str(exc))
+                continue
+            if key not in (ord(' '), ord('c'), 13):
+                continue
+            cloud = node.decoded_cloud()
+            if cloud is None:
+                node.get_logger().error('No LiDAR cloud received yet')
+                continue
+            if cloud.stamp_sec == last_cloud_stamp:
+                node.get_logger().warn('Using a duplicate LiDAR cloud stamp')
+            last_cloud_stamp = cloud.stamp_sec
+            image = frame.copy()
+            node.get_logger().info('Captured V4L2 image; pick image points')
+            image_points = _pick_image_points_from_image(
+                image, f'Pick {args.camera} pixels'
+            )
+            if not image_points:
+                node.get_logger().warn(
+                    'No image points selected; skipping LiDAR picking for this sample'
+                )
+                continue
+            node.get_logger().info(
+                'Pick matching LiDAR points in the same order. '
+                'Open3D uses shift+left click and shift+right click undo.'
+            )
+            cloud_points = _pick_cloud_points(cloud.points_xyz)
+            if not cloud_points:
+                node.get_logger().warn(
+                    'No LiDAR points selected; correspondences were not appended'
+                )
+                continue
+            new_correspondences = _make_correspondences(image_points, cloud_points)
+            if not new_correspondences:
+                node.get_logger().warn(
+                    'Image/LiDAR point counts did not overlap; no correspondences appended'
+                )
+                continue
+            start_id = len(correspondences) + 1
+            correspondences.extend(
+                Correspondence(
+                    id=start_id + index,
+                    lidar_xyz=item.lidar_xyz,
+                    image_uv=item.image_uv,
+                )
+                for index, item in enumerate(new_correspondences)
+            )
+            node.get_logger().info(
+                f'Added {len(new_correspondences)} correspondences'
+            )
+    finally:
+        camera.release()
+        cv2.destroyAllWindows()
+        node.destroy_node()
+        if rclpy.ok():
+            rclpy.shutdown()
+
+
 def main(argv: list[str] | None = None) -> int:
     """Run integrated extrinsic capture, pick, and solve workflow."""
     args = _parse_args(list(sys.argv[1:] if argv is None else argv))
     configs = load_config_set(sensors_path=args.sensors_config)
     try:
+        if args.source == 'v4l2':
+            return _interactive_v4l2(args, configs.sensors)
         return _interactive(args, configs.sensors)
     except KeyboardInterrupt:
         return 0

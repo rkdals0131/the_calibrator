@@ -86,6 +86,30 @@ def test_intrinsic_cli_defaults_to_v4l2_source():
     assert args.source == 'v4l2'
 
 
+def test_extrinsic_cli_accepts_v4l2_source_overrides():
+    """Extrinsic can select direct V4L2 image capture from launch/CLI."""
+    args = extrinsic_calibrator._parse_args([
+        '--camera', 'right',
+        '--source', 'v4l2',
+        '--device', '/dev/video2',
+        '--width', '1600',
+        '--height', '1200',
+        '--fps', '20',
+        '--fourcc', 'MJPG',
+        '--exposure', '156',
+        '--gain', '0',
+    ])
+    assert args.camera == 'right'
+    assert args.source == 'v4l2'
+    assert args.device == '/dev/video2'
+    assert args.width == 1600
+    assert args.height == 1200
+    assert args.fps == 20.0
+    assert args.fourcc == 'MJPG'
+    assert args.exposure == 156
+    assert args.gain == 0
+
+
 def test_intrinsic_default_output_is_flat_timestamp_yaml(tmp_path):
     """Intrinsic default output uses flat timestamped YAML files."""
     output = intrinsic_calibrator._default_output(

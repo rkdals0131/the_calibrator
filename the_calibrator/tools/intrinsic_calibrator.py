@@ -5,6 +5,7 @@
 from __future__ import annotations
 
 import argparse
+import colorsys
 from datetime import datetime
 import os
 from pathlib import Path
@@ -63,6 +64,7 @@ from the_calibrator.video.v4l2_capture import (
 
 SAVE_KEY_COOLDOWN_SEC = 2.0
 EDIT_KEY_COOLDOWN_SEC = 0.2
+CAPTURE_FLASH_SEC = 0.6
 
 
 def _configure_stdout() -> None:
@@ -165,6 +167,43 @@ def _overlay(image, camera: str, count: int, visible: bool):
     return output
 
 
+def _rainbow_bgr(index: int, total: int) -> tuple[int, int, int]:
+    """Return a vivid BGR color for one indexed detected corner."""
+    hue = float(index) / float(max(total, 1))
+    red, green, blue = colorsys.hsv_to_rgb(hue, 1.0, 1.0)
+    return int(blue * 255), int(green * 255), int(red * 255)
+
+
+def _draw_charuco_corner_flash(image, corners, ids):
+    """Draw captured ChArUco internal chessboard corners without marker boxes."""
+    output = image.copy()
+    if corners is None or ids is None:
+        return output
+    points = corners.reshape(-1, 2)
+    flat_ids = ids.reshape(-1)
+    for idx, ((x_pos, y_pos), corner_id) in enumerate(zip(points, flat_ids)):
+        color = _rainbow_bgr(idx, len(points))
+        center = (int(round(x_pos)), int(round(y_pos)))
+        cv2.circle(output, center, 6, color, -1, lineType=cv2.LINE_AA)
+        cv2.circle(output, center, 8, (255, 255, 255), 1, lineType=cv2.LINE_AA)
+        cv2.putText(output, str(int(corner_id)), (center[0] + 7, center[1] - 7),
+                    cv2.FONT_HERSHEY_SIMPLEX, 0.38, color, 1,
+                    lineType=cv2.LINE_AA)
+    return output
+
+
+def _display_frame(frame, detector, detection, capture_flash: dict) -> object:
+    """Return the normal detection overlay or the brief captured-corner flash."""
+    if (time.monotonic() < float(capture_flash.get('until', 0.0))
+            and capture_flash.get('frame') is not None):
+        return _draw_charuco_corner_flash(
+            capture_flash.get('frame'),
+            capture_flash.get('corners'),
+            capture_flash.get('ids'),
+        )
+    return detector.draw(frame, detection)
+
+
 def _v4l2_overrides(args: argparse.Namespace) -> dict[str, object]:
     """Return V4L2 setting overrides from command-line args."""
     return {
@@ -200,7 +239,8 @@ def _save(args: argparse.Namespace, sensors_config: dict, calibration_config: di
 def _handle_key(args: argparse.Namespace, configs, board, frame,
                 detection, all_corners: list, all_ids: list,
                 image_size: tuple[int, int] | None, logger,
-                key_state: dict[int, float]) -> tuple[bool, object]:
+                key_state: dict[int, float],
+                capture_flash: dict) -> tuple[bool, object]:
     """Handle OpenCV keyboard shortcuts for intrinsic capture."""
     raw_key = cv2.waitKey(1)
     if raw_key < 0:
@@ -213,6 +253,12 @@ def _handle_key(args: argparse.Namespace, configs, board, frame,
             all_corners.append(detection.charuco_corners.copy())
             all_ids.append(detection.charuco_ids.copy())
             image_size = (frame.shape[1], frame.shape[0])
+            capture_flash.update({
+                'until': time.monotonic() + CAPTURE_FLASH_SEC,
+                'frame': frame.copy(),
+                'corners': detection.charuco_corners.copy(),
+                'ids': detection.charuco_ids.copy(),
+            })
             logger(f'Captured {len(all_corners)} frames')
         else:
             logger('ChArUco board is not visible')
@@ -254,6 +300,7 @@ def _run_v4l2(args: argparse.Namespace, configs, board, detector) -> int:
     all_ids = []
     image_size = None
     key_state = {}
+    capture_flash = {}
     try:
         while True:
             frame = camera.read()
@@ -264,12 +311,12 @@ def _run_v4l2(args: argparse.Namespace, configs, board, detector) -> int:
                     return 1
                 continue
             detection = detector.detect(frame)
-            display = detector.draw(frame, detection)
+            display = _display_frame(frame, detector, detection, capture_flash)
             cv2.imshow(window, _overlay(display, args.camera, len(all_corners),
                                         detection.visible))
             done, image_size = _handle_key(
                 args, configs, board, frame, detection, all_corners, all_ids,
-                image_size, _console_log, key_state,
+                image_size, _console_log, key_state, capture_flash,
             )
             if done:
                 return 0
@@ -291,6 +338,7 @@ def _run_ros(args: argparse.Namespace, configs, board, detector) -> int:
     all_ids = []
     image_size = None
     key_state = {}
+    capture_flash = {}
     try:
         while rclpy.ok():
             rclpy.spin_once(node, timeout_sec=0.001)
@@ -301,12 +349,12 @@ def _run_ros(args: argparse.Namespace, configs, board, detector) -> int:
                 continue
             frame = node.latest_image
             detection = detector.detect(frame)
-            display = detector.draw(frame, detection)
+            display = _display_frame(frame, detector, detection, capture_flash)
             cv2.imshow(window, _overlay(display, args.camera, len(all_corners),
                                         detection.visible))
             done, image_size = _handle_key(
                 args, configs, board, frame, detection, all_corners, all_ids,
-                image_size, node.get_logger().info, key_state,
+                image_size, node.get_logger().info, key_state, capture_flash,
             )
             if done:
                 return 0

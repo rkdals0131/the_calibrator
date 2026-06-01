@@ -132,6 +132,10 @@ def _charuco_points_for_calibrate_camera(
     board: object,
 ) -> tuple[list[np.ndarray], list[np.ndarray]]:
     """Map ChArUco corner ids to object/image points for cv2.calibrateCamera."""
+    if hasattr(board, 'matchImagePoints'):
+        return _charuco_points_with_board_match(
+            all_charuco_corners, all_charuco_ids, board
+        )
     board_corners = np.asarray(board.getChessboardCorners(), dtype=np.float32)
     object_points = []
     image_points = []
@@ -143,8 +147,44 @@ def _charuco_points_for_calibrate_camera(
         valid = (flat_ids >= 0) & (flat_ids < len(board_corners))
         if int(valid.sum()) < 4:
             continue
+        if _charuco_ids_collinear(board, flat_ids[valid]):
+            continue
         object_points.append(board_corners[flat_ids[valid]].reshape(-1, 1, 3))
         image_points.append(image[valid].reshape(-1, 1, 2))
     if not object_points:
         raise ValueError('No valid ChArUco corner ids captured')
     return object_points, image_points
+
+
+def _charuco_points_with_board_match(
+    all_charuco_corners: list[np.ndarray],
+    all_charuco_ids: list[np.ndarray],
+    board: object,
+) -> tuple[list[np.ndarray], list[np.ndarray]]:
+    """Use the current OpenCV board API to map ChArUco ids to 3D/2D points."""
+    object_points = []
+    image_points = []
+    for corners, ids in zip(all_charuco_corners, all_charuco_ids):
+        if ids is None or corners is None:
+            continue
+        ids_array = np.asarray(ids, dtype=np.int32).reshape(-1, 1)
+        if len(ids_array) < 4 or _charuco_ids_collinear(board, ids_array):
+            continue
+        image = np.asarray(corners, dtype=np.float32).reshape(-1, 1, 2)
+        obj_points, img_points = board.matchImagePoints(image, ids_array)
+        if len(obj_points) < 4:
+            continue
+        object_points.append(np.asarray(obj_points, dtype=np.float32))
+        image_points.append(np.asarray(img_points, dtype=np.float32))
+    if not object_points:
+        raise ValueError('No valid ChArUco corner ids captured')
+    return object_points, image_points
+
+
+def _charuco_ids_collinear(board: object, ids: np.ndarray) -> bool:
+    """Return true for ChArUco observations that cannot constrain calibration."""
+    if hasattr(board, 'checkCharucoCornersCollinear'):
+        return bool(board.checkCharucoCornersCollinear(
+            np.asarray(ids, dtype=np.int32).reshape(-1, 1)
+        ))
+    return False
