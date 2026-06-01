@@ -80,10 +80,10 @@ def test_intrinsic_save_key_debounce(monkeypatch):
     assert intrinsic_calibrator._key_allowed(ord('s'), state)
 
 
-def test_intrinsic_cli_defaults_to_ros_source():
-    """Intrinsic launch-first entry uses ROS image topics by default."""
+def test_intrinsic_cli_defaults_to_v4l2_source():
+    """Intrinsic launch-first entry uses direct V4L2 capture by default."""
     args = intrinsic_calibrator._parse_args([])
-    assert args.source == 'ros'
+    assert args.source == 'v4l2'
 
 
 def test_intrinsic_default_output_is_flat_timestamp_yaml(tmp_path):

@@ -129,7 +129,7 @@ def _parse_args(argv: list[str]) -> argparse.Namespace:
     """Parse command-line arguments."""
     parser = argparse.ArgumentParser()
     parser.add_argument('--camera', choices=['left', 'right'], default='left')
-    parser.add_argument('--source', choices=['v4l2', 'ros'], default='ros')
+    parser.add_argument('--source', choices=['v4l2', 'ros'], default='v4l2')
     parser.add_argument('--sensors-config', default=None)
     parser.add_argument('--calibration-config', default=None)
     parser.add_argument('--output', default=None)
@@ -139,6 +139,8 @@ def _parse_args(argv: list[str]) -> argparse.Namespace:
     parser.add_argument('--height', type=int, default=None)
     parser.add_argument('--fps', type=float, default=None)
     parser.add_argument('--fourcc', default=None)
+    parser.add_argument('--exposure', type=int, default=None)
+    parser.add_argument('--gain', type=int, default=None)
     args, _unknown = parser.parse_known_args(argv)
     return args
 
@@ -171,6 +173,8 @@ def _v4l2_overrides(args: argparse.Namespace) -> dict[str, object]:
         'height': args.height,
         'fps': args.fps,
         'fourcc': args.fourcc,
+        'exposure': args.exposure,
+        'gain': args.gain,
     }
 
 

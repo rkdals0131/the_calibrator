@@ -32,6 +32,8 @@ def _intrinsic_node(context):
     _append_optional(context, arguments, 'height', '--height')
     _append_optional(context, arguments, 'fps', '--fps')
     _append_optional(context, arguments, 'fourcc', '--fourcc')
+    _append_optional(context, arguments, 'exposure', '--exposure')
+    _append_optional(context, arguments, 'gain', '--gain')
     return [
         Node(
             package='the_calibrator',
@@ -46,8 +48,8 @@ def _intrinsic_node(context):
 def generate_launch_description():
     """Create the ROS 2 launch description."""
     return LaunchDescription([
-        DeclareLaunchArgument('camera', default_value='left'),  # left | right
-        DeclareLaunchArgument('source', default_value='ros'),  # ros | v4l2
+        DeclareLaunchArgument('camera', default_value='right'),  # left | right
+        DeclareLaunchArgument('source', default_value='v4l2'),  # ros | v4l2
         DeclareLaunchArgument('sensors_config', default_value=''),
         DeclareLaunchArgument('calibration_config', default_value=''),
         DeclareLaunchArgument('output', default_value=''),
@@ -57,5 +59,7 @@ def generate_launch_description():
         DeclareLaunchArgument('height', default_value=''),
         DeclareLaunchArgument('fps', default_value=''),
         DeclareLaunchArgument('fourcc', default_value=''),
+        DeclareLaunchArgument('exposure', default_value=''),
+        DeclareLaunchArgument('gain', default_value=''),
         OpaqueFunction(function=_intrinsic_node),
     ])

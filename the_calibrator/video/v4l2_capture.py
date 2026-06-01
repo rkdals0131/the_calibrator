@@ -4,6 +4,8 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 import re
+import subprocess
+import sys
 from typing import Any
 
 import cv2
@@ -16,8 +18,12 @@ class CaptureSettings:
     device: str
     width: int = 1600
     height: int = 1200
-    fps: float = 60.0
+    fps: float = 20.0
     fourcc: str = 'MJPG'
+    auto_exposure: bool = False
+    exposure: int | None = 156
+    gain: int | None = 0
+    power_line_frequency: int | None = 2
 
 
 @dataclass(frozen=True)
@@ -41,6 +47,7 @@ class OpenCvV4L2Camera:
         if not self.capture.isOpened():
             self.capture.release()
             raise RuntimeError(f'Failed to open V4L2 camera {settings.device}')
+        _apply_v4l2_controls(settings)
         self.capture.set(cv2.CAP_PROP_BUFFERSIZE, 1)
         if settings.fourcc:
             self.capture.set(cv2.CAP_PROP_FOURCC, cv2.VideoWriter_fourcc(*settings.fourcc))
@@ -83,8 +90,14 @@ def settings_from_config(config: dict[str, Any], side: str,
         height=int(side_config.get(
             'height', images.get('resolution', {}).get('height', 1200)
         )),
-        fps=float(side_config.get('fps', 60)),
+        fps=float(side_config.get('fps', 20)),
         fourcc=str(side_config.get('fourcc', 'MJPG')),
+        auto_exposure=bool(side_config.get('auto_exposure', False)),
+        exposure=_optional_int(side_config.get('exposure', 156)),
+        gain=_optional_int(side_config.get('gain', 0)),
+        power_line_frequency=_optional_int(
+            side_config.get('power_line_frequency', 2)
+        ),
     )
 
 
@@ -94,6 +107,52 @@ def _device_arg(device: str) -> int | str:
     if match:
         return int(match.group(1))
     return device
+
+
+def _apply_v4l2_controls(settings: CaptureSettings) -> None:
+    """Apply exposure-related controls through v4l2-ctl when available."""
+    _set_v4l2_control(
+        settings.device,
+        'auto_exposure',
+        3 if settings.auto_exposure else 1,
+    )
+    if not settings.auto_exposure and settings.exposure is not None:
+        _set_v4l2_control(settings.device, 'exposure_time_absolute', settings.exposure)
+    if settings.gain is not None:
+        _set_v4l2_control(settings.device, 'gain', settings.gain)
+    if settings.power_line_frequency is not None:
+        _set_v4l2_control(
+            settings.device,
+            'power_line_frequency',
+            settings.power_line_frequency,
+        )
+
+
+def _set_v4l2_control(device: str, control: str, value: int) -> None:
+    """Best-effort wrapper for setting one V4L2 control."""
+    try:
+        result = subprocess.run(
+            ['v4l2-ctl', '-d', str(device), '-c', f'{control}={int(value)}'],
+            check=False,
+            capture_output=True,
+            text=True,
+        )
+    except FileNotFoundError:
+        print('v4l2-ctl not found; skipping camera controls', file=sys.stderr)
+        return
+    if result.returncode != 0:
+        message = (result.stderr or result.stdout).strip()
+        print(
+            f'Failed to set {control}={value} on {device}: {message}',
+            file=sys.stderr,
+        )
+
+
+def _optional_int(value: Any) -> int | None:
+    """Convert optional YAML/CLI control values to int."""
+    if value is None or value == '':
+        return None
+    return int(value)
 
 
 def _fourcc_to_string(value: int) -> str:

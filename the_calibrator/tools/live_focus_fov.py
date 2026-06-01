@@ -30,6 +30,8 @@ def _parse_args(argv: list[str]) -> argparse.Namespace:
     parser.add_argument('--height', type=int, default=None)
     parser.add_argument('--fps', type=float, default=None)
     parser.add_argument('--fourcc', default=None)
+    parser.add_argument('--exposure', type=int, default=None)
+    parser.add_argument('--gain', type=int, default=None)
     parser.add_argument('--gamma', type=float, default=1.6)
     parser.add_argument('--detect-hz', type=float, default=8.0)
     args, _unknown = parser.parse_known_args(argv)
@@ -44,6 +46,8 @@ def _camera(config, side: str, args: argparse.Namespace) -> OpenCvV4L2Camera | N
         'height': args.height,
         'fps': args.fps,
         'fourcc': args.fourcc,
+        'exposure': args.exposure,
+        'gain': args.gain,
     }
     try:
         return OpenCvV4L2Camera(settings_from_config(config, side, overrides))
