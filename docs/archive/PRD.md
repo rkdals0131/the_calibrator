@@ -1,3 +1,5 @@
+> 역사적 문서 (2026-07-21 보관). 현재 동작의 기준은 README.md, docs/ARCHITECTURE.md, docs/CONVENTIONS.md이며, 이 문서의 설정값·요구사항은 최신이 아닐 수 있다.
+
 # the_calibrator PRD Draft
 
 ## 1. Product summary

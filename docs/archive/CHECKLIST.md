@@ -1,3 +1,5 @@
+> 역사적 문서 (2026-07-21 보관). 체크 상태가 실제 구현과 일치하지 않는 항목이 있다 (예: fisheye candidate 저장, heatmap 화면 표시, 오버레이 PNG 저장은 미구현). 현재 동작의 기준은 README.md, docs/ARCHITECTURE.md, docs/CONVENTIONS.md.
+
 # the_calibrator Implementation Checklist
 
 ## Phase 1 — Package skeleton
