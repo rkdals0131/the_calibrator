@@ -3,31 +3,37 @@
 from types import SimpleNamespace
 
 import numpy as np
+import pytest
 
 from the_calibrator.calibration.extrinsic import Correspondence
 from the_calibrator.calibration.intrinsic import camera_info_yaml, IntrinsicResult
 from the_calibrator.calibration.projection import CameraModel, project_points, Transform
-from the_calibrator.storage.yaml_io import read_yaml, write_yaml
+from the_calibrator.extrinsic.session import ExtrinsicSession
+from the_calibrator.storage.artifacts import load_latest_run, publish_intrinsic_run
+from the_calibrator.storage.yaml_io import read_yaml
 from the_calibrator.tools import extrinsic_calibrator
 from the_calibrator.tools import intrinsic_calibrator
 from the_calibrator.tools.extrinsic_calibrator import (
     _load_correspondences,
     _mouse_wheel_delta,
     _nearest_projected_point,
+    _prepare_solution,
+    _publish_solution,
     _selection_marker,
-    _solve,
     _write_correspondences,
 )
 
 
-def test_extrinsic_solve_uses_latest_flat_calibration_files(tmp_path):
-    """Extrinsic solve reads latest flat YAML inputs and writes a transform."""
+def test_extrinsic_solve_publishes_accepted_immutable_run(tmp_path):
+    """Reviewed quality-passing output advances the accepted latest pointer."""
     camera = CameraModel.from_values(800, 600, 500.0, 500.0, 400.0, 300.0)
     intrinsic = IntrinsicResult(camera, 0.1, 12, (800, 600))
-    write_yaml(tmp_path / 'left_intrinsic_20260101_000000000000.yaml',
-               camera_info_yaml(intrinsic, 'left_camera'))
-    write_yaml(tmp_path / 'left_intrinsic_20260101_000001000000.yaml',
-               camera_info_yaml(intrinsic, 'left_camera'))
+    intrinsic_run = publish_intrinsic_run(
+        tmp_path,
+        camera='left',
+        intrinsic_data=camera_info_yaml(intrinsic, 'left_camera'),
+        status='accepted',
+    )
     points = np.array([
         [-0.5, -0.3, 3.0],
         [0.5, -0.3, 3.2],
@@ -43,16 +49,58 @@ def test_extrinsic_solve_uses_latest_flat_calibration_files(tmp_path):
         Correspondence(idx + 1, tuple(image_uv), tuple(point_xyz))
         for idx, (image_uv, point_xyz) in enumerate(zip(uv, points))
     ]
-    _write_correspondences(tmp_path / 'left_correspondences.yaml', correspondences)
     args = extrinsic_calibrator._parse_args(['--camera', 'left'])
-    output = _solve(args, {'storage': {'root_dir': str(tmp_path)}})
+    session = ExtrinsicSession(
+        'left', (800, 600), 'os_lidar', 'left_cam_optical_frame', 0.05
+    )
+    session.correspondences.extend(correspondences)
+    sensors = {
+        'storage': {'root_dir': str(tmp_path)},
+        'images': {'left': {'optical_frame': 'left_cam_optical_frame'}},
+        'lidar': {'expected_cloud_frame': 'os_lidar'},
+        'sync': {'slop_sec': 0.05},
+    }
+    calibration = {
+        'extrinsic': {
+            'min_correspondences': 6,
+            'quality': {
+                'max_mean_error_px': 5.0,
+                'max_p95_error_px': 8.0,
+                'min_inlier_ratio': 0.7,
+                'min_positive_depth_ratio': 1.0,
+            },
+        },
+    }
+    prepared, intrinsic_path, _camera = _prepare_solution(
+        args, sensors, calibration, session
+    )
+    assert prepared.passes_quality
+    output = _publish_solution(
+        args, sensors, session, prepared, intrinsic_path, accept=True
+    )
     data = read_yaml(output)
     matrix = np.asarray(data['T_camera_optical_from_lidar'])
     np.testing.assert_allclose(matrix, np.eye(4), atol=1e-5)
-    assert data['intrinsic_path'].endswith(
-        'left_intrinsic_20260101_000001000000.yaml'
+    assert data['source_frame'] == 'os_lidar'
+    assert data['target_frame'] == 'left_cam_optical_frame'
+    latest = load_latest_run(tmp_path, 'left', 'extrinsic')
+    assert latest.directory == output.parent
+    assert latest.manifest['intrinsic_sha256'] == intrinsic_run.manifest['intrinsic_sha256']
+    newer_intrinsic = IntrinsicResult(camera, 0.2, 13, (800, 600))
+    publish_intrinsic_run(
+        tmp_path,
+        camera='left',
+        intrinsic_data=camera_info_yaml(newer_intrinsic, 'left_camera'),
+        status='accepted',
     )
-    assert output.name.startswith('left_extrinsic_')
+    with pytest.raises(ValueError, match='stale or unaccepted intrinsic'):
+        _publish_solution(
+            args, sensors, session, prepared, intrinsic_path, accept=True
+        )
+    candidate = _publish_solution(
+        args, sensors, session, prepared, intrinsic_path, accept=False
+    )
+    assert read_yaml(candidate)['status'] == 'candidate'
 
 
 def test_tool_modules_import():
