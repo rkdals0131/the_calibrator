@@ -1,0 +1,47 @@
+name: calibration-ci
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  pure-python:
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v6
+      - name: Install pure Python test dependencies
+        run: |
+          python3 -m pip install --upgrade pip
+          python3 -m pip install pytest numpy pyyaml opencv-contrib-python-headless
+      - name: Run ROS-independent core tests
+        env:
+          PYTEST_DISABLE_PLUGIN_AUTOLOAD: "1"
+        run: |
+          pytest -q \
+            test/test_artifacts.py \
+            test/test_calib_home.py \
+            test/test_extrinsic.py \
+            test/test_extrinsic_session.py \
+            test/test_focus_metrics.py \
+            test/test_intrinsic_outputs.py \
+            test/test_pointcloud2_decode.py \
+            test/test_projection.py \
+            test/test_yaml_io.py
+
+  ros-humble:
+    runs-on: ubuntu-latest
+    container:
+      image: ubuntu:jammy
+    steps:
+      - uses: actions/checkout@v6
+      - uses: ros-tooling/setup-ros@v0.7
+        with:
+          required-ros-distributions: humble
+      - uses: ros-tooling/action-ros-ci@v0.3
+        with:
+          package-name: the_calibrator
+          target-ros2-distro: humble
