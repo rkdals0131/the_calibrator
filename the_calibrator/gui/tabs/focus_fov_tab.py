@@ -2,15 +2,21 @@
 
 from __future__ import annotations
 
-import time
-
-from PySide6.QtCore import QTimer
+from PySide6.QtCore import QObject, QTimer, Signal
 from PySide6.QtWidgets import QGridLayout, QLabel, QWidget
 
 from the_calibrator.app.app_state import AppState
 from the_calibrator.charuco.board import config_from_mapping, create_board
 from the_calibrator.charuco.detector import CharucoDetector
-from the_calibrator.charuco.quality import charuco_quality_metrics
+from the_calibrator.focus.pipeline import (
+    CameraCaptureWorker,
+    draw_detection,
+    FocusAnalysisConfig,
+    FocusAnalysisResult,
+    FocusAnalyzer,
+    LatestFrameAnalyzer,
+    RateMeter,
+)
 from the_calibrator.focus.scorer import FocusScorer
 from the_calibrator.gui.widgets.image_view import ImageView
 from the_calibrator.gui.widgets.plot_widget import PlotWidget
@@ -21,29 +27,21 @@ from the_calibrator.video.v4l2_capture import (
 )
 
 
+class _AnalysisSignals(QObject):
+    """Queue worker results onto the Qt GUI thread."""
+
+    result_ready = Signal(str, object)
+    failed = Signal(str, str)
+
+
 class FocusFovTab(QWidget):
     """Show live V4L2 images, focus scores, and negotiated capture settings."""
 
     def __init__(self, state: AppState) -> None:
-        """Create the tab."""
+        """Create the tab and its per-camera capture/analysis workers."""
         super().__init__()
         self.state = state
-        weights = state.calibration_config.get('focus', {}).get('weights')
-        self.left_scorer = FocusScorer(weights=weights)
-        self.right_scorer = FocusScorer(weights=weights)
-        self.left_camera = self._open_camera('left')
-        self.right_camera = self._open_camera('right')
-        self.left_last_detection_at = 0.0
-        self.right_last_detection_at = 0.0
-        self.left_last_metrics: dict[str, float] = {}
-        self.right_last_metrics: dict[str, float] = {}
-        self.left_last_visible = False
-        self.right_last_visible = False
-        board_config = config_from_mapping(state.calibration_config)
-        self.expected_corners = (board_config.squares_x - 1) * (
-            board_config.squares_y - 1
-        )
-        self.detector = CharucoDetector(create_board(board_config))
+        self._closed = False
         self.left_view = ImageView('No left image')
         self.right_view = ImageView('No right image')
         self.left_plot = PlotWidget()
@@ -57,70 +55,129 @@ class FocusFovTab(QWidget):
         layout.addWidget(self.left_plot, 2, 0)
         layout.addWidget(self.right_plot, 2, 1)
         layout.addWidget(self.status, 3, 0, 1, 2)
+
+        board_config = config_from_mapping(state.calibration_config)
+        expected_corners = (board_config.squares_x - 1) * (
+            board_config.squares_y - 1
+        )
+        analysis_config = FocusAnalysisConfig.from_mapping(
+            state.calibration_config
+        )
+        weights = state.calibration_config.get('focus', {}).get('weights')
+        self._signals = _AnalysisSignals(self)
+        self._signals.result_ready.connect(self._on_analysis_result)
+        self._signals.failed.connect(self._on_analysis_error)
+        self._analysis_results: dict[str, FocusAnalysisResult] = {}
+        self._display_sequences = {'left': -1, 'right': -1}
+        self._display_rates = {'left': RateMeter(), 'right': RateMeter()}
+        self._capture_workers = {
+            side: CameraCaptureWorker(
+                self._camera_factory(side)
+            )
+            for side in ('left', 'right')
+        }
+        self._analysis_workers = {
+            side: LatestFrameAnalyzer(
+                FocusAnalyzer(
+                    CharucoDetector(create_board(board_config)),
+                    expected_corners,
+                    FocusScorer(weights=weights),
+                    analysis_config,
+                ),
+                lambda result, side=side: self._signals.result_ready.emit(
+                    side, result
+                ),
+                lambda exc, side=side: self._signals.failed.emit(
+                    side, str(exc)
+                ),
+            )
+            for side in ('left', 'right')
+        }
+        for worker in self._capture_workers.values():
+            worker.start()
         self.timer = QTimer(self)
         self.timer.timeout.connect(self.refresh)
         self.timer.start(15)
 
-    def _open_camera(self, side: str) -> OpenCvV4L2Camera | None:
-        """Open a configured V4L2 camera and report failures in the status panel."""
-        try:
-            return OpenCvV4L2Camera(settings_from_config(self.state.sensors_config, side))
-        except RuntimeError as exc:
-            self.state.status[f'{side}_camera'] = str(exc)
-            return None
+    def _camera_factory(self, side: str):
+        """Create a callback that opens and owns one camera in its worker."""
+        settings = settings_from_config(self.state.sensors_config, side)
+        return lambda: OpenCvV4L2Camera(settings)
 
     def refresh(self) -> None:
-        """Refresh display from V4L2 capture devices."""
+        """Render the newest frames without running capture or analysis here."""
         self._refresh_side('left')
         self._refresh_side('right')
         self.status.set_status('Internal format', 'bgr8')
 
     def _refresh_side(self, side: str) -> None:
-        """Read and score one camera side."""
-        camera = self.left_camera if side == 'left' else self.right_camera
+        """Render the newest captured frame for one camera."""
+        worker = self._capture_workers[side]
+        captured = worker.latest(self._display_sequences[side])
+        if captured is None:
+            if worker.error:
+                self.status.set_status(f'{side.title()} camera', worker.error)
+            return
+        self._display_sequences[side] = captured.sequence
+        self._analysis_workers[side].submit(captured.sequence, captured.image)
+        result = self._analysis_results.get(side)
+        display = draw_detection(
+            captured.image,
+            None if result is None else result.detection,
+        )
         view = self.left_view if side == 'left' else self.right_view
-        plot = self.left_plot if side == 'left' else self.right_plot
-        scorer = self.left_scorer if side == 'left' else self.right_scorer
-        if camera is None:
-            self.status.set_status(f'{side.title()} camera',
-                                   self.state.status.get(f'{side}_camera', 'not open'))
-            return
-        image = camera.read()
-        if image is None:
-            self.status.set_status(f'{side.title()} camera', 'read failed')
-            return
-        now = time.monotonic()
-        last_at_name = f'{side}_last_detection_at'
-        metrics_name = f'{side}_last_metrics'
-        visible_name = f'{side}_last_visible'
-        if now - getattr(self, last_at_name) >= 0.125:
-            detection = self.detector.detect(image)
-            setattr(self, metrics_name,
-                    charuco_quality_metrics(detection, self.expected_corners))
-            setattr(self, visible_name, detection.visible)
-            setattr(self, last_at_name, now)
-            display = self.detector.draw(image, detection)
-        else:
-            display = image
-        score = scorer.score(image, getattr(self, metrics_name))
-        plot.add_value(score.score)
         view.set_image(display)
-        setattr(self.state, f'{side}_focus', score)
-        negotiated = camera.negotiated
-        self.status.set_status(f'{side.title()} focus', f'{score.score:.3f}')
+        display_fps = self._display_rates[side].tick()
+        negotiated = captured.negotiated
         self.status.set_status(
             f'{side.title()} capture',
             f'{negotiated.device} {negotiated.width}x{negotiated.height} '
             f'@ {negotiated.fps:.1f} {negotiated.fourcc}',
         )
         self.status.set_status(
-            f'{side.title()} ChArUco',
-            'visible' if getattr(self, visible_name) else 'not visible',
+            f'{side.title()} display FPS', f'{display_fps:.1f}'
         )
 
+    def _on_analysis_result(
+        self,
+        side: str,
+        result: FocusAnalysisResult,
+    ) -> None:
+        """Consume one queued worker result on the Qt GUI thread."""
+        if self._closed:
+            return
+        previous = self._analysis_results.get(side)
+        if previous is not None and result.sequence <= previous.sequence:
+            return
+        self._analysis_results[side] = result
+        plot = self.left_plot if side == 'left' else self.right_plot
+        plot.add_value(result.score.score)
+        setattr(self.state, f'{side}_focus', result.score)
+        self.status.set_status(
+            f'{side.title()} focus', f'{result.score.score:.3f}'
+        )
+        self.status.set_status(
+            f'{side.title()} analysis FPS', f'{result.analysis_fps:.1f}'
+        )
+        self.status.set_status(
+            f'{side.title()} analysis size',
+            f'{result.analysis_size[0]}x{result.analysis_size[1]}',
+        )
+        self.status.set_status(
+            f'{side.title()} ChArUco',
+            'visible' if result.visible else 'not visible',
+        )
+
+    def _on_analysis_error(self, side: str, message: str) -> None:
+        """Show an analysis-worker failure on the Qt GUI thread."""
+        if not self._closed:
+            self.status.set_status(f'{side.title()} analysis', message)
+
     def close(self) -> None:
-        """Release camera handles."""
+        """Stop workers and release their camera handles."""
+        self._closed = True
         self.timer.stop()
-        for camera in (self.left_camera, self.right_camera):
-            if camera is not None:
-                camera.release()
+        for worker in self._capture_workers.values():
+            worker.stop()
+        for worker in self._analysis_workers.values():
+            worker.stop()

@@ -50,11 +50,18 @@ def fft_high_freq(image: np.ndarray, radius_ratio: float = 0.08) -> float:
     return float(np.mean(np.log1p(magnitude[mask])))
 
 
-def compute_image_metrics(image: np.ndarray) -> dict[str, float]:
-    """Compute all image-only focus metrics."""
+def compute_spatial_metrics(image: np.ndarray) -> dict[str, float]:
+    """Compute the inexpensive spatial-domain focus metrics."""
     return {
         'laplacian_var': laplacian_variance(image),
         'tenengrad': tenengrad(image),
         'brenner': brenner(image),
+    }
+
+
+def compute_image_metrics(image: np.ndarray) -> dict[str, float]:
+    """Compute all image-only focus metrics."""
+    return {
+        **compute_spatial_metrics(image),
         'fft_high_freq': fft_high_freq(image),
     }

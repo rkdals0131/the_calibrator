@@ -48,7 +48,15 @@ class FocusScorer:
     def score(self, image_bgr: np.ndarray,
               charuco_metrics: dict[str, float] | None = None) -> FocusScore:
         """Compute the fused focus score."""
-        raw = compute_image_metrics(image_bgr)
+        return self.score_metrics(compute_image_metrics(image_bgr), charuco_metrics)
+
+    def score_metrics(
+        self,
+        image_metrics: dict[str, float],
+        charuco_metrics: dict[str, float] | None = None,
+    ) -> FocusScore:
+        """Fuse already-computed image metrics with optional ChArUco metrics."""
+        raw = {name: float(value) for name, value in image_metrics.items()}
         if charuco_metrics:
             raw.update({k: float(v) for k, v in charuco_metrics.items()})
         normalized = self.normalizer.update(_compress_metrics(raw))

@@ -3,15 +3,24 @@
 from __future__ import annotations
 
 import argparse
+from dataclasses import replace
 import sys
-import time
+import threading
 
 import cv2
 
 from the_calibrator.charuco.board import config_from_mapping, create_board
 from the_calibrator.charuco.detector import CharucoDetector
-from the_calibrator.charuco.quality import charuco_quality_metrics
 from the_calibrator.config.loader import load_config_set
+from the_calibrator.focus.pipeline import (
+    CameraCaptureWorker,
+    draw_detection,
+    FocusAnalysisConfig,
+    FocusAnalysisResult,
+    FocusAnalyzer,
+    LatestFrameAnalyzer,
+    RateMeter,
+)
 from the_calibrator.focus.scorer import FocusScorer
 from the_calibrator.video.v4l2_capture import (
     OpenCvV4L2Camera,
@@ -34,11 +43,17 @@ def _parse_args(argv: list[str]) -> argparse.Namespace:
     parser.add_argument('--gain', type=int, default=None)
     parser.add_argument('--gamma', type=float, default=1.6)
     parser.add_argument('--detect-hz', type=float, default=8.0)
+    parser.add_argument('--analysis-scale', type=float, default=None)
+    parser.add_argument('--fft-hz', type=float, default=None)
+    parser.add_argument(
+        '--roi-mode', choices=('full_image', 'center', 'charuco'), default=None
+    )
+    parser.add_argument('--roi-fraction', type=float, default=None)
     args, _unknown = parser.parse_known_args(argv)
     return args
 
 
-def _camera(config, side: str, args: argparse.Namespace) -> OpenCvV4L2Camera | None:
+def _camera(config, side: str, args: argparse.Namespace) -> OpenCvV4L2Camera:
     """Open one configured camera side."""
     overrides = {
         'device': args.left_device if side == 'left' else args.right_device,
@@ -49,22 +64,24 @@ def _camera(config, side: str, args: argparse.Namespace) -> OpenCvV4L2Camera | N
         'exposure': args.exposure,
         'gain': args.gain,
     }
-    try:
-        return OpenCvV4L2Camera(settings_from_config(config, side, overrides))
-    except RuntimeError as exc:
-        print(exc, file=sys.stderr)
-        return None
+    return OpenCvV4L2Camera(settings_from_config(config, side, overrides))
 
 
 def _draw_overlay(image, side: str, score: float, visible: bool,
-                  negotiated, fps: float):
+                  negotiated, display_fps: float, analysis_fps: float,
+                  analysis_size: tuple[int, int] | None):
     """Draw focus information on a frame."""
     output = image.copy()
     lines = [
         f'{side}: focus {score * 100.0:5.1f}',
         f'{negotiated.device} {negotiated.width}x{negotiated.height} '
         f'@ {negotiated.fps:.1f} {negotiated.fourcc}',
-        f'display fps {fps:4.1f}',
+        f'display fps {display_fps:4.1f}  analysis fps {analysis_fps:4.1f}',
+        (
+            'analysis: pending'
+            if analysis_size is None
+            else f'analysis: {analysis_size[0]}x{analysis_size[1]}'
+        ),
         f'ChArUco: {"visible" if visible else "not visible"}',
         'q/esc: quit',
     ]
@@ -75,67 +92,114 @@ def _draw_overlay(image, side: str, score: float, visible: bool,
     return output
 
 
+def _analysis_config(
+    calibration: dict,
+    args: argparse.Namespace,
+) -> FocusAnalysisConfig:
+    """Combine config defaults with explicit CLI analysis overrides."""
+    config = FocusAnalysisConfig.from_mapping(calibration)
+    overrides = {
+        'scale': args.analysis_scale,
+        'fft_hz': args.fft_hz,
+        'roi_mode': args.roi_mode,
+        'roi_fraction': args.roi_fraction,
+    }
+    values = {name: value for name, value in overrides.items() if value is not None}
+    values['detect_hz'] = args.detect_hz
+    return replace(config, **values)
+
+
 def main(argv: list[str] | None = None) -> int:
     """Run the OpenCV live focus tool."""
     args = _parse_args(list(sys.argv[1:] if argv is None else argv))
     configs = load_config_set(args.sensors_config, args.calibration_config)
     board_config = config_from_mapping(configs.calibration)
     expected = (board_config.squares_x - 1) * (board_config.squares_y - 1)
-    detector = CharucoDetector(create_board(board_config))
-    cameras = {
-        'left': _camera(configs.sensors, 'left', args),
-        'right': _camera(configs.sensors, 'right', args),
-    }
-    cameras = {side: camera for side, camera in cameras.items() if camera is not None}
-    if not cameras:
-        return 1
-    scorers = {
-        side: FocusScorer(
-            weights=configs.calibration.get('focus', {}).get('weights'),
-            gamma=args.gamma,
+    analysis_config = _analysis_config(configs.calibration, args)
+    capture_workers = {
+        side: CameraCaptureWorker(
+            lambda side=side: _camera(configs.sensors, side, args)
         )
-        for side in cameras
+        for side in ('left', 'right')
     }
-    metrics = {side: {} for side in cameras}
-    visible = {side: False for side in cameras}
-    last_detection = {side: 0.0 for side in cameras}
-    frame_count = {side: 0 for side in cameras}
-    fps_start = {side: time.monotonic() for side in cameras}
-    fps_value = {side: 0.0 for side in cameras}
-    detect_interval = 1.0 / max(float(args.detect_hz), 0.1)
+    results: dict[str, FocusAnalysisResult] = {}
+    results_lock = threading.Lock()
+
+    def store_result(side: str, result: FocusAnalysisResult) -> None:
+        with results_lock:
+            results[side] = result
+
+    def report_analysis_error(side: str, exc: Exception) -> None:
+        print(f'{side} focus analysis failed: {exc}', file=sys.stderr)
+
+    analysis_workers = {
+        side: LatestFrameAnalyzer(
+            FocusAnalyzer(
+                CharucoDetector(create_board(board_config)),
+                expected,
+                FocusScorer(
+                    weights=configs.calibration.get('focus', {}).get('weights'),
+                    gamma=args.gamma,
+                ),
+                analysis_config,
+            ),
+            lambda result, side=side: store_result(side, result),
+            lambda exc, side=side: report_analysis_error(side, exc),
+        )
+        for side in capture_workers
+    }
+    display_rates = {side: RateMeter() for side in capture_workers}
+    displayed_sequence = {side: -1 for side in capture_workers}
+    reported_errors: dict[str, str | None] = {side: None for side in capture_workers}
+    for worker in capture_workers.values():
+        worker.start()
     try:
         while True:
-            for side, camera in cameras.items():
-                frame = camera.read()
-                if frame is None:
+            displayed_any = False
+            for side, worker in capture_workers.items():
+                captured = worker.latest(displayed_sequence[side])
+                if captured is None:
+                    error = worker.error
+                    if error and error != reported_errors[side]:
+                        print(f'{side} camera: {error}', file=sys.stderr)
+                        reported_errors[side] = error
                     continue
-                now = time.monotonic()
-                if now - last_detection[side] >= detect_interval:
-                    detection = detector.detect(frame)
-                    metrics[side] = charuco_quality_metrics(detection, expected)
-                    visible[side] = detection.visible
-                    last_detection[side] = now
-                    display = detector.draw(frame, detection)
-                else:
-                    display = frame
-                score = scorers[side].score(frame, metrics[side])
-                frame_count[side] += 1
-                elapsed = now - fps_start[side]
-                if elapsed >= 1.0:
-                    fps_value[side] = frame_count[side] / elapsed
-                    frame_count[side] = 0
-                    fps_start[side] = now
+                displayed_any = True
+                displayed_sequence[side] = captured.sequence
+                analysis_workers[side].submit(captured.sequence, captured.image)
+                display_fps = display_rates[side].tick()
+                with results_lock:
+                    result = results.get(side)
+                display = draw_detection(
+                    captured.image,
+                    None if result is None else result.detection,
+                )
                 cv2.imshow(
                     f'the_calibrator {side}',
-                    _draw_overlay(display, side, score.score, visible[side],
-                                  camera.negotiated, fps_value[side]),
+                    _draw_overlay(
+                        display,
+                        side,
+                        0.0 if result is None else result.score.score,
+                        False if result is None else result.visible,
+                        captured.negotiated,
+                        display_fps,
+                        0.0 if result is None else result.analysis_fps,
+                        None if result is None else result.analysis_size,
+                    ),
                 )
+            if (
+                not displayed_any
+                and all(worker.finished for worker in capture_workers.values())
+            ):
+                return 1
             key = cv2.waitKey(1) & 0xFF
             if key in (27, ord('q')):
                 return 0
     finally:
-        for camera in cameras.values():
-            camera.release()
+        for worker in capture_workers.values():
+            worker.stop()
+        for worker in analysis_workers.values():
+            worker.stop()
         cv2.destroyAllWindows()
 
 
