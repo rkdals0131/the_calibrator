@@ -1,0 +1,1 @@
+"""Extrinsic calibration workflow components."""
