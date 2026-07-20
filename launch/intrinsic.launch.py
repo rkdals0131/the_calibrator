@@ -21,12 +21,13 @@ def _intrinsic_node(context):
     arguments = [
         '--camera', _launch_value(context, 'camera'),
         '--source', _launch_value(context, 'source'),
-        '--min-captures', _launch_value(context, 'min_captures'),
     ]
     _append_optional(context, arguments, 'sensors_config', '--sensors-config')
     _append_optional(context, arguments, 'calibration_config',
                      '--calibration-config')
     _append_optional(context, arguments, 'output', '--output')
+    _append_optional(context, arguments, 'calib_dir', '--calib-dir')
+    _append_optional(context, arguments, 'min_captures', '--min-captures')
     _append_optional(context, arguments, 'device', '--device')
     _append_optional(context, arguments, 'width', '--width')
     _append_optional(context, arguments, 'height', '--height')
@@ -53,7 +54,8 @@ def generate_launch_description():
         DeclareLaunchArgument('sensors_config', default_value=''),
         DeclareLaunchArgument('calibration_config', default_value=''),
         DeclareLaunchArgument('output', default_value=''),
-        DeclareLaunchArgument('min_captures', default_value='10'),
+        DeclareLaunchArgument('calib_dir', default_value=''),
+        DeclareLaunchArgument('min_captures', default_value=''),
         DeclareLaunchArgument('device', default_value=''),
         DeclareLaunchArgument('width', default_value=''),
         DeclareLaunchArgument('height', default_value=''),

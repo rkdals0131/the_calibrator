@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import argparse
 import colorsys
+from dataclasses import dataclass, field
 from datetime import datetime
 import os
 from pathlib import Path
@@ -34,6 +35,7 @@ _configure_qt_fonts()
 os.environ.setdefault('QT_LOGGING_RULES', 'qt.qpa.fonts=false')
 
 import cv2  # noqa: E402
+import numpy as np
 
 _configure_qt_fonts()
 
@@ -45,16 +47,27 @@ from the_calibrator.calibration.intrinsic import (
     calibrate_charuco_pinhole,
     camera_info_yaml,
     corner_coverage_heatmap,
+    coverage_status,
 )
 from the_calibrator.charuco.board import config_from_mapping, create_board
 from the_calibrator.charuco.detector import CharucoDetector
+from the_calibrator.charuco.quality import (
+    CaptureGateResult,
+    CharucoPose,
+    capture_gate_config_from_mapping,
+    evaluate_capture,
+)
 from the_calibrator.config.loader import load_config_set
 from the_calibrator.ros.image_subscriber import (
     decode_compressed_image,
     decode_raw_image,
 )
 from the_calibrator.ros.qos import qos_profile
-from the_calibrator.storage.calibration_paths import timestamped_calibration_path
+from the_calibrator.storage.calibration_paths import (
+    timestamped_calibration_path,
+)
+from the_calibrator.storage.artifacts import publish_intrinsic_run
+from the_calibrator.storage.calibration_paths import calibration_root
 from the_calibrator.storage.yaml_io import write_yaml
 from the_calibrator.video.v4l2_capture import (
     OpenCvV4L2Camera,
@@ -65,6 +78,17 @@ from the_calibrator.video.v4l2_capture import (
 SAVE_KEY_COOLDOWN_SEC = 2.0
 EDIT_KEY_COOLDOWN_SEC = 0.2
 CAPTURE_FLASH_SEC = 0.6
+
+
+@dataclass
+class CaptureSession:
+    """Accepted intrinsic observations shared by ROS and V4L2 modes."""
+
+    corners: list = field(default_factory=list)
+    ids: list = field(default_factory=list)
+    frames: list = field(default_factory=list)
+    poses: list[CharucoPose] = field(default_factory=list)
+    image_size: tuple[int, int] | None = None
 
 
 def _configure_stdout() -> None:
@@ -135,7 +159,8 @@ def _parse_args(argv: list[str]) -> argparse.Namespace:
     parser.add_argument('--sensors-config', default=None)
     parser.add_argument('--calibration-config', default=None)
     parser.add_argument('--output', default=None)
-    parser.add_argument('--min-captures', type=int, default=10)
+    parser.add_argument('--calib-dir', default=None)
+    parser.add_argument('--min-captures', type=int, default=None)
     parser.add_argument('--device', default=None)
     parser.add_argument('--width', type=int, default=None)
     parser.add_argument('--height', type=int, default=None)
@@ -152,17 +177,158 @@ def _default_output(sensors_config: dict, camera: str) -> Path:
     return timestamped_calibration_path(sensors_config, camera, 'intrinsic')
 
 
-def _overlay(image, camera: str, count: int, visible: bool):
-    """Draw shortcut and detection status text."""
+def _coverage_config(calibration_config: dict) -> tuple:
+    """Return live coverage thresholds and fixed grid dimensions."""
+    intrinsic = calibration_config.get('intrinsic', {})
+    coverage = intrinsic.get('coverage', {})
+    return (
+        (int(coverage.get('grid_cols', 8)),
+         int(coverage.get('grid_rows', 6))),
+        float(coverage.get('target_filled_ratio', 0.80)),
+        float(coverage.get('min_tilt_span_deg', 20.0)),
+    )
+
+
+def _coverage_snapshot(session: CaptureSession, args, calibration_config: dict,
+                       fallback_image_size: tuple[int, int]):
+    """Return heatmap and progress for the current capture session."""
+    image_size = session.image_size or fallback_image_size
+    grid_size, target_ratio, min_tilt = _coverage_config(calibration_config)
+    heatmap = corner_coverage_heatmap(
+        session.corners, image_size, grid_size
+    )
+    status = coverage_status(
+        session.corners,
+        session.poses,
+        image_size,
+        _minimum_captures(args, calibration_config),
+        target_ratio,
+        min_tilt,
+        grid_size,
+    )
+    return heatmap, status
+
+
+def _minimum_captures(args, calibration_config: dict) -> int:
+    """Return the CLI override or canonical intrinsic capture minimum."""
+    if args.min_captures is not None:
+        return int(args.min_captures)
+    return int(calibration_config.get('intrinsic', {}).get('min_captures', 10))
+
+
+def _draw_coverage_hud(image, heatmap: dict, status, poses: list[CharucoPose]):
+    """Draw the fixed 8x6 coverage grid and pose diversity history."""
     output = image.copy()
+    counts = np.asarray(heatmap['counts'], dtype=np.int32)
+    rows, cols = counts.shape
+    cell_size = max(12, min(24, output.shape[1] // 50))
+    grid_width = cols * cell_size
+    panel_width = max(grid_width, 310)
+    x_start = max(8, output.shape[1] - panel_width - 12)
+    y_start = 12
+    maximum = max(int(counts.max()), 1)
+    for row in range(rows):
+        for col in range(cols):
+            value = int(counts[row, col])
+            strength = value / maximum
+            color = (
+                30,
+                int(70 + 185 * strength),
+                int(20 + 80 * (1.0 - strength)),
+            ) if value else (45, 45, 45)
+            top_left = (
+                x_start + col * cell_size,
+                y_start + row * cell_size,
+            )
+            bottom_right = (
+                top_left[0] + cell_size - 2,
+                top_left[1] + cell_size - 2,
+            )
+            cv2.rectangle(output, top_left, bottom_right, color, -1)
+            cv2.rectangle(output, top_left, bottom_right, (190, 190, 190), 1)
+
+    text_y = y_start + rows * cell_size + 22
+    cv2.putText(
+        output,
+        f'coverage {status.filled_ratio * 100:.0f}%  '
+        f'tilt span {status.tilt_span_deg:.0f} deg',
+        (x_start, text_y),
+        cv2.FONT_HERSHEY_SIMPLEX,
+        0.48,
+        (255, 255, 255),
+        1,
+        lineType=cv2.LINE_AA,
+    )
+    cv2.putText(
+        output,
+        f'distance span {status.distance_span_m:.2f} m',
+        (x_start, text_y + 20),
+        cv2.FONT_HERSHEY_SIMPLEX,
+        0.48,
+        (255, 255, 255),
+        1,
+        lineType=cv2.LINE_AA,
+    )
+    if poses:
+        _draw_pose_bars(output, poses, x_start, text_y + 30, grid_width)
+    return output
+
+
+def _draw_pose_bars(image, poses: list[CharucoPose], x_pos: int,
+                    y_pos: int, width: int) -> None:
+    """Draw compact tilt and distance history bars below the coverage grid."""
+    bar_width = max(3, width // max(len(poses), 1))
+    distances = [pose.distance_m for pose in poses]
+    max_distance = max(distances, default=1.0)
+    for index, pose in enumerate(poses):
+        x_start = x_pos + index * bar_width
+        tilt_height = int(np.clip(pose.tilt_deg / 60.0, 0.0, 1.0) * 36)
+        distance_height = int(
+            np.clip(pose.distance_m / max(max_distance, 1e-6), 0.0, 1.0)
+            * 36
+        )
+        cv2.rectangle(
+            image,
+            (x_start, y_pos + 40 - tilt_height),
+            (x_start + max(1, bar_width // 2), y_pos + 40),
+            (0, 200, 255),
+            -1,
+        )
+        cv2.rectangle(
+            image,
+            (x_start + max(1, bar_width // 2), y_pos + 40 - distance_height),
+            (x_start + bar_width - 1, y_pos + 40),
+            (255, 180, 0),
+            -1,
+        )
+
+
+def _overlay(image, camera: str, session: CaptureSession,
+             gate: CaptureGateResult, args, calibration_config: dict,
+             show_hud: bool):
+    """Draw shortcuts, capture-gate evidence, coverage, and next action."""
+    output = image.copy()
+    fallback_size = (image.shape[1], image.shape[0])
+    heatmap, status = _coverage_snapshot(
+        session, args, calibration_config, fallback_size
+    )
+    if show_hud:
+        output = _draw_coverage_hud(output, heatmap, status, session.poses)
+    cta = (
+        'READY: press s to solve and save'
+        if status is not None and status.ready
+        else 'Move board across image and vary tilt/distance'
+    )
     lines = [
-        f'{camera} intrinsic captures: {count}',
-        f'ChArUco: {"visible" if visible else "not visible"}',
-        'space/c: capture  u: undo  s: solve+save  q/esc: quit',
+        f'{camera} intrinsic captures: {len(session.corners)}',
+        f'Capture gate: {gate.reason}  blur={gate.blur_laplacian:.1f}',
+        cta,
+        'space/c: capture  u: undo  h: HUD  s: solve+save  q/esc: quit',
     ]
     for idx, line in enumerate(lines):
+        color = (0, 255, 0) if idx != 1 or gate.accepted else (0, 180, 255)
         cv2.putText(output, line, (12, 28 + idx * 24),
-                    cv2.FONT_HERSHEY_SIMPLEX, 0.65, (0, 255, 0), 2,
+                    cv2.FONT_HERSHEY_SIMPLEX, 0.65, color, 2,
                     lineType=cv2.LINE_AA)
     return output
 
@@ -218,68 +384,153 @@ def _v4l2_overrides(args: argparse.Namespace) -> dict[str, object]:
 
 
 def _save(args: argparse.Namespace, sensors_config: dict, calibration_config: dict,
-          board, all_corners: list, all_ids: list, image_size: tuple[int, int]) -> Path:
+          board, session: CaptureSession):
     """Run ChArUco calibration and save a YAML result."""
-    if len(all_corners) < int(args.min_captures):
-        raise ValueError(f'Need at least {args.min_captures} valid captures')
-    result = calibrate_charuco_pinhole(all_corners, all_ids, board, image_size)
-    output = Path(args.output) if args.output else _default_output(
-        sensors_config, args.camera
+    minimum = _minimum_captures(args, calibration_config)
+    if len(session.corners) < minimum:
+        raise ValueError(f'Need at least {minimum} valid captures')
+    if session.image_size is None:
+        raise ValueError('No valid ChArUco captures yet')
+    intrinsic = calibration_config.get('intrinsic', {})
+    result = calibrate_charuco_pinhole(
+        session.corners,
+        session.ids,
+        board,
+        session.image_size,
+        intrinsic['quality_labels'],
+        intrinsic.get('outlier_rejection'),
     )
     data = camera_info_yaml(result, f'{args.camera}_camera')
     data['calibration_date'] = datetime.now().strftime('%Y-%m-%d %H:%M:%S')
     data['charuco'] = calibration_config.get('charuco', {})
     data['corner_coverage_heatmap'] = corner_coverage_heatmap(
-        all_corners, image_size
+        session.corners, session.image_size
     )
-    write_yaml(output, data)
-    return output
+    data['captured_frame_count'] = len(session.frames)
+    save_frames = bool(intrinsic.get('save_capture_frames', False))
+    data['capture_frames_saved'] = save_frames
+    extra_artifacts = {}
+    if save_frames:
+        for index, frame in enumerate(session.frames, start=1):
+            ok, encoded = cv2.imencode('.png', frame)
+            if not ok:
+                raise OSError(f'Failed to encode captured frame {index}')
+            extra_artifacts[f'captures/{index:03d}.png'] = encoded.tobytes()
+        data['capture_frames_directory'] = 'captures'
+    _heatmap, readiness = _coverage_snapshot(
+        session, args, calibration_config, session.image_size
+    )
+    data['coverage_ready'] = readiness.ready
+    accepted = result.quality_label in {'GOOD', 'USABLE'} and readiness.ready
+    data['status'] = 'accepted' if accepted else 'rejected'
+    run = publish_intrinsic_run(
+        calibration_root(sensors_config),
+        camera=args.camera,
+        intrinsic_data=data,
+        status=data['status'],
+        extra_artifacts=extra_artifacts,
+    )
+    output = run.directory / 'intrinsic.yaml'
+    if args.output:
+        write_yaml(Path(args.output), data)
+    return output, result
+
+
+def _show_undistort_preview(frame, result) -> None:
+    """Show the just-solved original and undistorted image side by side."""
+    undistorted = cv2.undistort(
+        frame,
+        result.camera.camera_matrix,
+        result.camera.distortion,
+    )
+    original = frame.copy()
+    cv2.putText(original, 'original', (12, 28), cv2.FONT_HERSHEY_SIMPLEX,
+                0.7, (0, 255, 255), 2, lineType=cv2.LINE_AA)
+    cv2.putText(undistorted, 'undistorted', (12, 28),
+                cv2.FONT_HERSHEY_SIMPLEX, 0.7, (0, 255, 0), 2,
+                lineType=cv2.LINE_AA)
+    cv2.namedWindow('the_calibrator undistort preview', cv2.WINDOW_NORMAL)
+    cv2.imshow(
+        'the_calibrator undistort preview',
+        np.hstack((original, undistorted)),
+    )
 
 
 def _handle_key(args: argparse.Namespace, configs, board, frame,
-                detection, all_corners: list, all_ids: list,
-                image_size: tuple[int, int] | None, logger,
+                detection, gate: CaptureGateResult, session: CaptureSession,
+                logger,
                 key_state: dict[int, float],
-                capture_flash: dict) -> tuple[bool, object]:
+                capture_flash: dict, display_state: dict) -> bool:
     """Handle OpenCV keyboard shortcuts for intrinsic capture."""
     raw_key = cv2.waitKey(1)
     if raw_key < 0:
-        return False, image_size
+        return False
     key = raw_key & 0xFF
     if not _key_allowed(key, key_state):
-        return False, image_size
+        return False
     if key in (ord(' '), ord('c'), 13):
-        if detection.visible and detection.charuco_corners is not None:
-            all_corners.append(detection.charuco_corners.copy())
-            all_ids.append(detection.charuco_ids.copy())
-            image_size = (frame.shape[1], frame.shape[0])
+        if gate.accepted and gate.pose is not None:
+            session.corners.append(detection.charuco_corners.copy())
+            session.ids.append(detection.charuco_ids.copy())
+            session.frames.append(frame.copy())
+            session.poses.append(gate.pose)
+            if session.image_size is None:
+                session.image_size = (frame.shape[1], frame.shape[0])
             capture_flash.update({
                 'until': time.monotonic() + CAPTURE_FLASH_SEC,
                 'frame': frame.copy(),
                 'corners': detection.charuco_corners.copy(),
                 'ids': detection.charuco_ids.copy(),
             })
-            logger(f'Captured {len(all_corners)} frames')
+            logger(
+                f'Captured {len(session.corners)} frames '
+                f'(corners={gate.corner_count}, blur={gate.blur_laplacian:.1f}, '
+                f'tilt={gate.pose.tilt_deg:.1f} deg, '
+                f'distance={gate.pose.distance_m:.2f} m)'
+            )
         else:
-            logger('ChArUco board is not visible')
-    elif key == ord('u') and all_corners:
-        all_corners.pop()
-        all_ids.pop()
-        logger(f'Undo: {len(all_corners)} frames remain')
+            logger(f'Capture rejected: {gate.reason}')
+    elif key == ord('u') and session.corners:
+        session.corners.pop()
+        session.ids.pop()
+        session.frames.pop()
+        session.poses.pop()
+        if not session.corners:
+            session.image_size = None
+        logger(f'Undo: {len(session.corners)} frames remain')
+    elif key == ord('h'):
+        display_state['show_hud'] = not display_state.get('show_hud', True)
     elif key == ord('s'):
-        if image_size is None:
+        if session.image_size is None:
             logger('No valid ChArUco captures yet')
         else:
             try:
                 logger('Solving intrinsic calibration...')
-                path = _save(args, configs.sensors, configs.calibration,
-                             board, all_corners, all_ids, image_size)
+                path, result = _save(
+                    args,
+                    configs.sensors,
+                    configs.calibration,
+                    board,
+                    session,
+                )
                 logger(f'Intrinsic calibration saved to {path}')
+                logger(
+                    f'RMS={result.rms_px:.4f}px '
+                    f'quality={result.quality_label} '
+                    f'views={result.valid_image_count}'
+                )
+                if result.removed_capture_indices:
+                    removed = ', '.join(
+                        str(index + 1)
+                        for index in result.removed_capture_indices
+                    )
+                    logger(f'Outlier capture removed and re-solved: {removed}')
+                _show_undistort_preview(session.frames[-1], result)
             except Exception as exc:
                 logger(str(exc))
     elif key in (27, ord('q')):
-        return True, image_size
-    return False, image_size
+        return True
+    return False
 
 
 def _run_v4l2(args: argparse.Namespace, configs, board, detector) -> int:
@@ -296,11 +547,12 @@ def _run_v4l2(args: argparse.Namespace, configs, board, detector) -> int:
     )
     window = f'the_calibrator {args.camera} intrinsic'
     cv2.namedWindow(window, cv2.WINDOW_NORMAL)
-    all_corners = []
-    all_ids = []
-    image_size = None
+    session = CaptureSession()
+    gate_config = capture_gate_config_from_mapping(configs.calibration)
     key_state = {}
     capture_flash = {}
+    display = configs.calibration.get('intrinsic', {}).get('display', {})
+    display_state = {'show_hud': bool(display.get('show_coverage_hud', True))}
     try:
         while True:
             frame = camera.read()
@@ -311,12 +563,27 @@ def _run_v4l2(args: argparse.Namespace, configs, board, detector) -> int:
                     return 1
                 continue
             detection = detector.detect(frame)
+            gate = evaluate_capture(
+                frame,
+                detection,
+                board,
+                gate_config,
+                session.poses,
+                session.image_size,
+            )
             display = _display_frame(frame, detector, detection, capture_flash)
-            cv2.imshow(window, _overlay(display, args.camera, len(all_corners),
-                                        detection.visible))
-            done, image_size = _handle_key(
-                args, configs, board, frame, detection, all_corners, all_ids,
-                image_size, _console_log, key_state, capture_flash,
+            cv2.imshow(window, _overlay(
+                display,
+                args.camera,
+                session,
+                gate,
+                args,
+                configs.calibration,
+                display_state['show_hud'],
+            ))
+            done = _handle_key(
+                args, configs, board, frame, detection, gate, session,
+                _console_log, key_state, capture_flash, display_state,
             )
             if done:
                 return 0
@@ -334,11 +601,12 @@ def _run_ros(args: argparse.Namespace, configs, board, detector) -> int:
     )
     window = f'the_calibrator {args.camera} intrinsic'
     cv2.namedWindow(window, cv2.WINDOW_NORMAL)
-    all_corners = []
-    all_ids = []
-    image_size = None
+    session = CaptureSession()
+    gate_config = capture_gate_config_from_mapping(configs.calibration)
     key_state = {}
     capture_flash = {}
+    display = configs.calibration.get('intrinsic', {}).get('display', {})
+    display_state = {'show_hud': bool(display.get('show_coverage_hud', True))}
     try:
         while rclpy.ok():
             rclpy.spin_once(node, timeout_sec=0.001)
@@ -349,12 +617,27 @@ def _run_ros(args: argparse.Namespace, configs, board, detector) -> int:
                 continue
             frame = node.latest_image
             detection = detector.detect(frame)
+            gate = evaluate_capture(
+                frame,
+                detection,
+                board,
+                gate_config,
+                session.poses,
+                session.image_size,
+            )
             display = _display_frame(frame, detector, detection, capture_flash)
-            cv2.imshow(window, _overlay(display, args.camera, len(all_corners),
-                                        detection.visible))
-            done, image_size = _handle_key(
-                args, configs, board, frame, detection, all_corners, all_ids,
-                image_size, node.get_logger().info, key_state, capture_flash,
+            cv2.imshow(window, _overlay(
+                display,
+                args.camera,
+                session,
+                gate,
+                args,
+                configs.calibration,
+                display_state['show_hud'],
+            ))
+            done = _handle_key(
+                args, configs, board, frame, detection, gate, session,
+                node.get_logger().info, key_state, capture_flash, display_state,
             )
             if done:
                 return 0
@@ -370,7 +653,11 @@ def main(argv: list[str] | None = None) -> int:
     """Run the live ChArUco intrinsic calibration workflow."""
     _configure_stdout()
     args = _parse_args(list(sys.argv[1:] if argv is None else argv))
-    configs = load_config_set(args.sensors_config, args.calibration_config)
+    configs = load_config_set(
+        args.sensors_config,
+        args.calibration_config,
+        calib_dir=args.calib_dir,
+    )
     board_config = config_from_mapping(configs.calibration)
     board = create_board(board_config)
     detector = CharucoDetector(board)
