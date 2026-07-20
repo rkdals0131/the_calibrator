@@ -15,7 +15,12 @@ import rclpy
 from rclpy.node import Node
 from sensor_msgs.msg import CompressedImage, Image, PointCloud2
 
-from the_calibrator.calibration.projection import CameraModel, Transform
+from the_calibrator.calibration.projection import (
+    CameraModel,
+    project_camera_points,
+    require_projection_frames,
+    Transform,
+)
 from the_calibrator.config.loader import load_config_set
 from the_calibrator.pointcloud.pointcloud2_decode import decode_pointcloud2
 from the_calibrator.ros.image_subscriber import (
@@ -24,7 +29,17 @@ from the_calibrator.ros.image_subscriber import (
 )
 from the_calibrator.ros.projection_publisher import ProjectionPublisher
 from the_calibrator.ros.qos import qos_profile
-from the_calibrator.storage.calibration_paths import latest_calibration_path
+from the_calibrator.storage.artifacts import (
+    bound_artifact,
+    CalibrationRun,
+    intrinsic_is_current,
+    load_latest_run,
+    sha256_file,
+)
+from the_calibrator.storage.calibration_paths import (
+    calibration_root,
+    latest_calibration_path,
+)
 from the_calibrator.storage.yaml_io import read_yaml
 
 
@@ -36,6 +51,10 @@ def _parse_args(argv: list[str]) -> argparse.Namespace:
     parser.add_argument('--calibration-config', default=None)
     parser.add_argument('--intrinsic', default=None)
     parser.add_argument('--extrinsic', default=None)
+    parser.add_argument('--calib-dir', default=None)
+    parser.add_argument('--allow-legacy-artifacts', action='store_true')
+    parser.add_argument('--allow-stale-intrinsic', action='store_true')
+    parser.add_argument('--allow-image-scaling', action='store_true')
     parser.add_argument('--output-topic', default=None)
     parser.add_argument('--min-depth-m', type=float, default=None)
     parser.add_argument('--max-points', type=int, default=30000)
@@ -137,14 +156,7 @@ def _project_debug_points(
     safe = points_cam[depth_mask]
     if safe.size == 0:
         return np.empty((0, 2), dtype=np.float64), np.empty(0, dtype=np.float64)
-    uv, _jacobian = cv2.projectPoints(
-        safe.astype(np.float64),
-        np.zeros(3, dtype=np.float64),
-        np.zeros(3, dtype=np.float64),
-        camera.camera_matrix,
-        camera.distortion,
-    )
-    uv = uv.reshape(-1, 2)
+    uv = project_camera_points(safe, camera)
     inside = (
         (uv[:, 0] >= 0)
         & (uv[:, 0] < camera.width)
@@ -212,15 +224,8 @@ class ProjectionDebugNode(Node):
         super().__init__('the_calibrator_projection_debug')
         self.args = args
         self.camera_name = str(args.camera)
-        self.camera = _load_camera_model(
-            Path(args.intrinsic)
-            if args.intrinsic
-            else _default_calib_path(args, sensors_config, 'intrinsic')
-        )
-        self.transform = _load_transform(
-            Path(args.extrinsic)
-            if args.extrinsic
-            else _default_calib_path(args, sensors_config, 'extrinsic')
+        self.camera, self.transform, self.artifact_warning = (
+            self._load_calibration_bundle(args, sensors_config)
         )
         projection_config = calibration_config.get('projection', {})
         self.min_depth_m = (
@@ -277,6 +282,89 @@ class ProjectionDebugNode(Node):
         )
         self.get_logger().info(f'Image topic: {image_topic}; cloud topic: {cloud_topic}')
 
+    def _load_calibration_bundle(
+        self,
+        args: argparse.Namespace,
+        sensors_config: dict,
+    ) -> tuple[CameraModel, Transform, str]:
+        """Load an extrinsic and the exact intrinsic artifact bound by its run."""
+        root = calibration_root(sensors_config)
+        if args.extrinsic:
+            extrinsic_path = Path(args.extrinsic)
+            manifest_path = extrinsic_path.parent / 'manifest.yaml'
+            if manifest_path.exists():
+                manifest = read_yaml(manifest_path)
+                run = CalibrationRun(extrinsic_path.parent, manifest_path, manifest)
+                if manifest.get('status') != 'accepted' and not args.allow_stale_intrinsic:
+                    raise ValueError(
+                        'Explicit extrinsic run is not accepted; use '
+                        '--allow-stale-intrinsic only for deliberate review'
+                    )
+            elif not args.allow_legacy_artifacts:
+                raise ValueError(
+                    'Legacy extrinsic has no immutable manifest; pass '
+                    '--allow-legacy-artifacts for deliberate review'
+                )
+            else:
+                intrinsic_path = (
+                    Path(args.intrinsic) if args.intrinsic
+                    else _default_calib_path(args, sensors_config, 'intrinsic')
+                )
+                return (
+                    _load_camera_model(intrinsic_path),
+                    _load_transform(extrinsic_path),
+                    'LEGACY ARTIFACT OVERRIDE',
+                )
+        else:
+            try:
+                run = load_latest_run(root, args.camera, 'extrinsic')
+            except FileNotFoundError:
+                if not args.allow_legacy_artifacts:
+                    raise ValueError(
+                        'No accepted immutable extrinsic run; legacy files are '
+                        'disabled by default'
+                    )
+                return (
+                    _load_camera_model(
+                        Path(args.intrinsic) if args.intrinsic else
+                        _default_calib_path(args, sensors_config, 'intrinsic')
+                    ),
+                    _load_transform(
+                        _default_calib_path(args, sensors_config, 'extrinsic')
+                    ),
+                    'LEGACY ARTIFACT OVERRIDE',
+                )
+        extrinsic_path = bound_artifact(
+            run, 'extrinsic_artifact', 'extrinsic_sha256'
+        )
+        intrinsic_path = bound_artifact(
+            run, 'intrinsic_artifact', 'intrinsic_sha256'
+        )
+        if args.intrinsic:
+            requested = Path(args.intrinsic)
+            if sha256_file(requested) != run.manifest['intrinsic_sha256']:
+                raise ValueError('Explicit intrinsic does not match extrinsic manifest')
+            intrinsic_path = requested
+        current = False
+        try:
+            current = intrinsic_is_current(
+                root, args.camera, str(run.manifest['intrinsic_sha256'])
+            )
+        except (FileNotFoundError, ValueError):
+            current = False
+        if not current and not args.allow_stale_intrinsic:
+            raise ValueError(
+                'Extrinsic is STALE: its intrinsic checksum does not match the '
+                'accepted latest intrinsic; pass --allow-stale-intrinsic only '
+                'for deliberate review'
+            )
+        warning = '' if current else 'STALE INTRINSIC OVERRIDE'
+        return (
+            _load_camera_model(intrinsic_path),
+            _load_transform(extrinsic_path),
+            warning,
+        )
+
     def _decode_image(self, msg):
         if isinstance(msg, CompressedImage):
             return decode_compressed_image(msg)
@@ -291,11 +379,23 @@ class ProjectionDebugNode(Node):
         try:
             image = self._decode_image(image_msg)
             cloud = decode_pointcloud2(cloud_msg)
+            require_projection_frames(
+                self.transform,
+                image_frame=image.frame_id,
+                cloud_frame=cloud.frame_id,
+            )
             points = _sample_points(cloud.points_xyz, self.max_points)
-            camera = _scale_camera_model(
-                self.camera,
-                image.image_bgr.shape[1],
-                image.image_bgr.shape[0],
+            live_size = (image.image_bgr.shape[1], image.image_bgr.shape[0])
+            calibrated_size = (self.camera.width, self.camera.height)
+            if live_size != calibrated_size and not self.args.allow_image_scaling:
+                raise ValueError(
+                    f'Intrinsic {calibrated_size[0]}x{calibrated_size[1]} vs '
+                    f'live {live_size[0]}x{live_size[1]}; projection aborted. '
+                    'Use --allow-image-scaling only when there is no crop/ROI.'
+                )
+            camera = (
+                _scale_camera_model(self.camera, *live_size)
+                if live_size != calibrated_size else self.camera
             )
             overlay, visible_count = _draw_debug_overlay(
                 image.image_bgr,
@@ -322,6 +422,8 @@ class ProjectionDebugNode(Node):
             f'visible: {visible_count}/{used_count}  radius: {self.point_radius_px}px',
             f'image: {image.frame_id}  cloud: {cloud.frame_id}',
         ]
+        if self.artifact_warning:
+            lines.append(self.artifact_warning)
         for idx, line in enumerate(lines):
             cv2.putText(
                 image_bgr,
@@ -341,6 +443,7 @@ def main(argv: list[str] | None = None) -> int:
     configs = load_config_set(
         sensors_path=args.sensors_config,
         calibration_path=args.calibration_config,
+        calib_dir=args.calib_dir,
     )
     rclpy.init(args=None)
     node = ProjectionDebugNode(args, configs.sensors, configs.calibration)

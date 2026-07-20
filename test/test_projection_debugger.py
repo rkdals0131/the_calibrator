@@ -6,14 +6,18 @@ import pytest
 try:
     from the_calibrator.calibration.projection import CameraModel, Transform
     from the_calibrator.tools.projection_debugger import (
+        _parse_args,
         _draw_debug_overlay,
         _draw_projected_pixels,
         _project_debug_points,
         _sample_points,
         _scale_camera_model,
+        ProjectionDebugNode,
     )
-except Exception as exc:  # pragma: no cover - exercised only without ROS env
-    pytestmark = pytest.mark.skip(f'Projection debugger dependencies unavailable: {exc}')
+except ModuleNotFoundError as exc:  # pragma: no cover - only without ROS env
+    if exc.name not in {'rclpy', 'message_filters', 'sensor_msgs', 'cv_bridge'}:
+        raise
+    pytestmark = pytest.mark.skip(f'ROS dependency unavailable: {exc}')
 
 
 def test_projection_debugger_scales_intrinsics_to_live_image_size():
@@ -72,3 +76,65 @@ def test_projection_debugger_draws_larger_projected_pixels():
     _draw_projected_pixels(image, uv, colors, radius_px=2)
     assert np.count_nonzero(image) > 2
     assert np.count_nonzero(image[8:13, 8:13]) > 2
+
+
+def test_debugger_loads_bound_intrinsic_and_rejects_stale_chain(tmp_path):
+    """The consumer follows the extrinsic manifest, then enforces latest freshness."""
+    from the_calibrator.storage.artifacts import (
+        bound_artifact,
+        publish_extrinsic_run,
+        publish_intrinsic_run,
+    )
+
+    intrinsic_data = {
+        'image_width': 800,
+        'image_height': 600,
+        'calibration_rms_px': 0.4,
+        'valid_image_count': 20,
+        'quality_label': 'GOOD',
+        'camera_matrix': {
+            'rows': 3, 'cols': 3,
+            'data': [500.0, 0.0, 400.0, 0.0, 500.0, 300.0, 0.0, 0.0, 1.0],
+        },
+        'distortion_model': 'plumb_bob',
+        'distortion_coefficients': {
+            'rows': 1, 'cols': 5, 'data': [0.0] * 5,
+        },
+    }
+    intrinsic = publish_intrinsic_run(
+        tmp_path, camera='left', intrinsic_data=intrinsic_data, status='accepted'
+    )
+    intrinsic_path = bound_artifact(
+        intrinsic, 'intrinsic_artifact', 'intrinsic_sha256'
+    )
+    publish_extrinsic_run(
+        tmp_path,
+        camera='left',
+        intrinsic_path=intrinsic_path,
+        correspondences_data={'points': []},
+        extrinsic_data={
+            'source_frame': 'os_lidar',
+            'target_frame': 'left_cam_optical_frame',
+            'image_size': [800, 600],
+            'correspondence_count': 6,
+            'quality': {'mean_error_px': 1.0, 'p95_error_px': 2.0},
+            'T_camera_optical_from_lidar': np.eye(4),
+        },
+        status='accepted',
+    )
+    args = _parse_args(['--camera', 'left'])
+    sensors = {'storage': {'root_dir': str(tmp_path)}}
+    camera, transform, warning = ProjectionDebugNode._load_calibration_bundle(
+        object(), args, sensors
+    )
+    assert (camera.width, camera.height) == (800, 600)
+    assert transform.source_frame == 'os_lidar'
+    assert warning == ''
+
+    changed = dict(intrinsic_data)
+    changed['calibration_rms_px'] = 0.3
+    publish_intrinsic_run(
+        tmp_path, camera='left', intrinsic_data=changed, status='accepted'
+    )
+    with pytest.raises(ValueError, match='STALE'):
+        ProjectionDebugNode._load_calibration_bundle(object(), args, sensors)

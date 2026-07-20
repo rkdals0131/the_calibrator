@@ -17,6 +17,12 @@ def _append_optional(context, arguments: list[str], launch_name: str,
         arguments.extend([cli_name, value])
 
 
+def _append_flag(context, arguments: list[str], launch_name: str,
+                 cli_name: str) -> None:
+    if _launch_value(context, launch_name).lower() in {'1', 'true', 'yes'}:
+        arguments.append(cli_name)
+
+
 def _debug_node(context):
     selected_camera = _launch_value(context, 'camera')
     cameras = ('left', 'right') if selected_camera == 'both' else (selected_camera,)
@@ -29,6 +35,7 @@ def _debug_node(context):
             '--point-radius', _launch_value(context, 'point_radius'),
         ]
         _append_optional(context, arguments, 'sensors_config', '--sensors-config')
+        _append_optional(context, arguments, 'calib_dir', '--calib-dir')
         _append_optional(context, arguments, 'calibration_config',
                          '--calibration-config')
         if selected_camera != 'both':
@@ -38,6 +45,12 @@ def _debug_node(context):
         _append_optional(context, arguments, 'min_depth_m', '--min-depth-m')
         _append_optional(context, arguments, 'queue_size', '--queue-size')
         _append_optional(context, arguments, 'slop_sec', '--slop-sec')
+        _append_flag(context, arguments, 'allow_legacy_artifacts',
+                     '--allow-legacy-artifacts')
+        _append_flag(context, arguments, 'allow_stale_intrinsic',
+                     '--allow-stale-intrinsic')
+        _append_flag(context, arguments, 'allow_image_scaling',
+                     '--allow-image-scaling')
         nodes.append(
             Node(
                 package='the_calibrator',
@@ -60,14 +73,18 @@ def generate_launch_description():
         ),
         DeclareLaunchArgument('sensors_config', default_value=''),
         DeclareLaunchArgument('calibration_config', default_value=''),
+        DeclareLaunchArgument('calib_dir', default_value=''),
         DeclareLaunchArgument('intrinsic', default_value=''),
         DeclareLaunchArgument('extrinsic', default_value=''),
         DeclareLaunchArgument('output_topic', default_value=''),
         DeclareLaunchArgument('min_depth_m', default_value=''),
         DeclareLaunchArgument('max_points', default_value='30000'),
-        DeclareLaunchArgument('publish_hz', default_value='20.0'),
-        DeclareLaunchArgument('point_radius', default_value='4'),
+        DeclareLaunchArgument('publish_hz', default_value='3.0'),
+        DeclareLaunchArgument('point_radius', default_value='2'),
         DeclareLaunchArgument('queue_size', default_value='5'),
         DeclareLaunchArgument('slop_sec', default_value=''),
+        DeclareLaunchArgument('allow_legacy_artifacts', default_value='false'),
+        DeclareLaunchArgument('allow_stale_intrinsic', default_value='false'),
+        DeclareLaunchArgument('allow_image_scaling', default_value='false'),
         OpaqueFunction(function=_debug_node),
     ])
