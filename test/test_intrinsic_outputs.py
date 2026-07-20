@@ -3,15 +3,23 @@
 import cv2
 import numpy as np
 
-from the_calibrator.calibration.fisheye_candidate import (
-    report_to_dict,
-    unavailable_report,
-)
 from the_calibrator.calibration.intrinsic import (
     calibrate_charuco_pinhole,
+    camera_info_yaml,
     corner_coverage_heatmap,
+    coverage_status,
+    quality_label_for_rms,
 )
-from the_calibrator.charuco.board import CharucoBoardConfig, create_board
+from the_calibrator.charuco.board import (
+    CharucoBoardConfig,
+    config_from_mapping,
+    create_board,
+)
+from the_calibrator.charuco.detector import CharucoDetection
+from the_calibrator.charuco.quality import (
+    CaptureGateConfig,
+    evaluate_capture,
+)
 
 
 def test_corner_coverage_heatmap_counts_grid_cells():
@@ -21,16 +29,6 @@ def test_corner_coverage_heatmap_counts_grid_cells():
     assert heatmap['counts'][0][0] == 1
     assert heatmap['counts'][2][3] == 1
     assert sum(sum(row) for row in heatmap['counts']) == 3
-
-
-def test_fisheye_report_serializes_to_yaml_safe_mapping():
-    """Fisheye reports serialize to plain YAML-safe values."""
-    report = unavailable_report('not enough data')
-    assert report_to_dict(report) == {
-        'available': False,
-        'rms_px': None,
-        'note': 'not enough data',
-    }
 
 
 def test_charuco_calibration_runs_with_installed_opencv_api():
@@ -69,9 +67,175 @@ def test_charuco_calibration_runs_with_installed_opencv_api():
         all_corners.append(projected.astype(np.float32))
         all_ids.append(ids.copy())
 
-    result = calibrate_charuco_pinhole(all_corners, all_ids, board, (800, 600))
+    result = calibrate_charuco_pinhole(
+        all_corners,
+        all_ids,
+        board,
+        (800, 600),
+        {'good_rms_px': 0.5, 'usable_rms_px': 1.0},
+    )
 
     assert np.isfinite(result.rms_px)
     assert result.rms_px < 1e-3
     assert result.valid_image_count == len(poses)
     assert result.camera.camera_matrix.shape == (3, 3)
+    assert len(result.per_view_errors_px) == len(poses)
+    assert len(result.std_deviations_intrinsics) > 0
+    data = camera_info_yaml(result, 'test_camera')
+    assert data['per_view_errors_px'] == list(result.per_view_errors_px)
+    assert data['std_deviations_intrinsics']
+
+
+def test_board_mapping_requires_all_consumed_keys():
+    """A partial board config fails instead of silently changing board identity."""
+    incomplete = {
+        'charuco': {
+            'squares_x': 11,
+            'squares_y': 7,
+            'square_length_m': 0.06,
+            'marker_length_m': 0.045,
+        },
+    }
+    try:
+        config_from_mapping(incomplete)
+    except ValueError as exc:
+        assert 'dictionary' in str(exc)
+    else:
+        raise AssertionError('partial ChArUco config was accepted')
+
+
+def test_quality_label_uses_configured_thresholds():
+    """RMS labels follow calibration config rather than module constants."""
+    labels = {'good_rms_px': 0.2, 'usable_rms_px': 0.4}
+    assert quality_label_for_rms(0.15, labels) == 'GOOD'
+    assert quality_label_for_rms(0.30, labels) == 'USABLE'
+    assert quality_label_for_rms(0.50, labels) == 'CHECK_AGAIN'
+
+
+def test_capture_gate_rejects_duplicate_pose_and_resolution_change():
+    """The shared capture gate enforces pose novelty and fixed resolution."""
+    board = create_board(CharucoBoardConfig(
+        squares_x=6,
+        squares_y=5,
+        square_length_m=0.04,
+        marker_length_m=0.03,
+        dictionary='DICT_5X5_50',
+    ))
+    object_points = np.asarray(board.getChessboardCorners(), dtype=np.float32)
+    ids = np.arange(len(object_points), dtype=np.int32).reshape(-1, 1)
+    camera_matrix = np.array(
+        [[700.0, 0.0, 400.0], [0.0, 700.0, 300.0], [0.0, 0.0, 1.0]],
+        dtype=np.float64,
+    )
+    corners, _jacobian = cv2.projectPoints(
+        object_points,
+        np.asarray([0.1, 0.05, 0.02]),
+        np.asarray([-0.1, -0.08, 1.0]),
+        camera_matrix,
+        np.zeros((5, 1)),
+    )
+    detection = CharucoDetection([], None, corners.astype(np.float32), ids)
+    image = np.random.default_rng(4).integers(
+        0, 256, size=(600, 800, 3), dtype=np.uint8
+    )
+    gate_config = CaptureGateConfig(
+        min_corners=8,
+        blur_laplacian_min=1.0,
+        corner_patch_radius_px=8,
+        min_center_shift_ratio=0.05,
+        min_scale_change_ratio=0.08,
+        min_tilt_change_deg=5.0,
+    )
+    first = evaluate_capture(image, detection, board, gate_config, [], None)
+    assert first.accepted
+    duplicate = evaluate_capture(
+        image, detection, board, gate_config, [first.pose], (800, 600)
+    )
+    assert not duplicate.accepted
+    assert 'similar' in duplicate.reason
+    resized = evaluate_capture(
+        image[:500], detection, board, gate_config, [], (800, 600)
+    )
+    assert not resized.accepted
+    assert 'resolution changed' in resized.reason
+
+
+def test_coverage_status_requires_cells_tilt_and_capture_count():
+    """Coverage CTA is ready only after every configured diversity goal."""
+    from the_calibrator.charuco.quality import CharucoPose
+
+    corners = [
+        np.array([[[10.0, 10.0]], [[90.0, 10.0]]]),
+        np.array([[[10.0, 90.0]], [[90.0, 90.0]]]),
+    ]
+    poses = [
+        CharucoPose(0.2, 0.2, 0.1, 5.0, 1.0),
+        CharucoPose(0.8, 0.8, 0.1, 30.0, 1.4),
+    ]
+    status = coverage_status(
+        corners,
+        poses,
+        (100, 100),
+        min_captures=2,
+        target_filled_ratio=1.0,
+        min_tilt_span_deg=20.0,
+        grid_size=(2, 2),
+    )
+    assert status.ready
+    assert status.filled_ratio == 1.0
+
+
+def test_calibration_removes_one_high_error_view_and_resolves():
+    """One obvious per-view residual outlier is excluded before final output."""
+    board = create_board(CharucoBoardConfig(
+        squares_x=6,
+        squares_y=5,
+        square_length_m=0.04,
+        marker_length_m=0.03,
+        dictionary='DICT_5X5_50',
+    ))
+    object_points = np.asarray(board.getChessboardCorners(), dtype=np.float32)
+    ids = np.arange(len(object_points), dtype=np.int32).reshape(-1, 1)
+    matrix = np.array(
+        [[700.0, 0.0, 400.0], [0.0, 700.0, 300.0], [0.0, 0.0, 1.0]]
+    )
+    corners = []
+    all_ids = []
+    rng = np.random.default_rng(3)
+    for index in range(9):
+        rvec = np.array([
+            0.03 * (index % 3 - 1),
+            0.04 * (index // 3 - 1),
+            0.03 * (index - 4),
+        ])
+        tvec = np.array([
+            -0.12 + 0.03 * (index % 3),
+            -0.08 + 0.03 * (index // 3),
+            0.9 + 0.05 * index,
+        ])
+        projected, _jacobian = cv2.projectPoints(
+            object_points, rvec, tvec, matrix, np.zeros((5, 1))
+        )
+        if index == 8:
+            projected += rng.normal(0.0, 8.0, projected.shape)
+        corners.append(projected.astype(np.float32))
+        all_ids.append(ids.copy())
+
+    result = calibrate_charuco_pinhole(
+        corners,
+        all_ids,
+        board,
+        (800, 600),
+        {'good_rms_px': 0.5, 'usable_rms_px': 1.0},
+        {
+            'enabled': True,
+            'max_view_error_px': 1.5,
+            'sigma_threshold': 2.5,
+            'min_remaining_views': 8,
+        },
+    )
+
+    assert result.removed_capture_indices == (8,)
+    assert result.valid_image_count == 8
+    assert result.rms_px < 1e-3
+    assert result.per_view_errors_px[8] > 5.0

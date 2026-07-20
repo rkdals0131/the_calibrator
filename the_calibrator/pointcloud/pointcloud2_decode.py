@@ -57,21 +57,43 @@ def _numpy_dtype_from_fields(msg: Any) -> np.dtype:
 def decode_pointcloud2(msg: Any,
                        field_names: tuple[str, ...] | None = None,
                        remove_nans: bool = True) -> DecodedCloud:
-    """Decode x/y/z and optional scalar fields from PointCloud2."""
+    """Decode x/y/z and requested fields from a PointCloud2 message.
+
+    ``points_xyz`` is always populated from the required x/y/z fields.  The
+    optional ``field_names`` argument controls only the arrays exposed in the
+    ``fields`` mapping, so callers may request metadata fields without having
+    to repeat x/y/z.
+    """
     dtype = _numpy_dtype_from_fields(msg)
-    array = np.frombuffer(msg.data, dtype=dtype,
-                          count=int(msg.width) * int(msg.height))
-    desired = field_names or tuple(
+    width = int(msg.width)
+    height = int(msg.height)
+    point_step = int(msg.point_step)
+    row_step = int(msg.row_step)
+    row_payload_size = width * point_step
+    if height > 1 and row_step < row_payload_size:
+        raise ValueError('PointCloud2 row_step is smaller than one row of points')
+    required_size = 0 if height == 0 else (height - 1) * row_step + row_payload_size
+    if len(msg.data) < required_size:
+        raise ValueError('PointCloud2 data is shorter than its dimensions require')
+
+    array = np.ndarray(
+        shape=(height, width),
+        dtype=dtype,
+        buffer=msg.data,
+        strides=(row_step, point_step),
+    ).reshape(-1)
+    available = set(array.dtype.names or ())
+    desired = field_names if field_names is not None else tuple(
         name for name in ('x', 'y', 'z', 'intensity', 'reflectivity', 'ring', 'range')
-        if name in array.dtype.names
+        if name in available
     )
-    if not {'x', 'y', 'z'}.issubset(set(array.dtype.names or ())):
+    if not {'x', 'y', 'z'}.issubset(available):
         raise ValueError('PointCloud2 must include x, y, z fields')
     fields: dict[str, np.ndarray] = {}
     for name in desired:
-        if name in array.dtype.names:
+        if name in available:
             fields[name] = np.asarray(array[name])
-    points = np.column_stack((fields['x'], fields['y'], fields['z'])).astype(np.float64)
+    points = np.column_stack((array['x'], array['y'], array['z'])).astype(np.float64)
     if remove_nans:
         finite = np.isfinite(points).all(axis=1)
         points = points[finite]

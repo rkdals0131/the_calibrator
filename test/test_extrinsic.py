@@ -27,6 +27,13 @@ def test_solve_camera_from_lidar_recovers_identity_transform():
         Correspondence(idx, tuple(image_uv), tuple(point_xyz))
         for idx, (image_uv, point_xyz) in enumerate(zip(uv, points))
     ]
-    transform = solve_camera_from_lidar(pairs, camera)
+    transform = solve_camera_from_lidar(
+        pairs,
+        camera,
+        source_frame='os_lidar',
+        target_frame='left_cam_optical_frame',
+    )
     np.testing.assert_allclose(transform.rotation, np.eye(3), atol=1e-5)
     np.testing.assert_allclose(transform.translation, np.zeros(3), atol=1e-5)
+    assert transform.source_frame == 'os_lidar'
+    assert transform.target_frame == 'left_cam_optical_frame'

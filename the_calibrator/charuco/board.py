@@ -28,13 +28,27 @@ def _dictionary(name: str) -> object:
 
 def config_from_mapping(config: dict[str, Any]) -> CharucoBoardConfig:
     """Extract ChArUco board settings from calibration config."""
-    charuco = config.get('charuco', {})
+    required = (
+        'squares_x',
+        'squares_y',
+        'square_length_m',
+        'marker_length_m',
+        'dictionary',
+    )
+    charuco = config.get('charuco')
+    if not isinstance(charuco, dict):
+        raise ValueError('Missing required calibration config section: charuco')
+    missing = [key for key in required if key not in charuco]
+    if missing:
+        raise ValueError(
+            'Missing required ChArUco config keys: ' + ', '.join(missing)
+        )
     return CharucoBoardConfig(
-        squares_x=int(charuco.get('squares_x', 7)),
-        squares_y=int(charuco.get('squares_y', 11)),
-        square_length_m=float(charuco.get('square_length_m', 0.06)),
-        marker_length_m=float(charuco.get('marker_length_m', 0.045)),
-        dictionary=str(charuco.get('dictionary', 'DICT_5X5_100')),
+        squares_x=int(charuco['squares_x']),
+        squares_y=int(charuco['squares_y']),
+        square_length_m=float(charuco['square_length_m']),
+        marker_length_m=float(charuco['marker_length_m']),
+        dictionary=str(charuco['dictionary']),
     )
 
 

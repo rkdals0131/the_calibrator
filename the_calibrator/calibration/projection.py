@@ -58,6 +58,56 @@ class Transform:
         points = np.asarray(points_xyz, dtype=np.float64).reshape(-1, 3)
         return points @ self.rotation.T + self.translation.reshape(1, 3)
 
+    def require_source_frame(self, frame_id: str) -> None:
+        """Reject applying this transform to points expressed in another frame."""
+        actual = str(frame_id).strip()
+        expected = str(self.source_frame).strip()
+        if not actual:
+            raise ValueError('Point cloud frame_id is empty')
+        if not expected:
+            raise ValueError('Extrinsic source_frame is empty')
+        if actual != expected:
+            raise ValueError(
+                f'Point cloud frame {actual!r} does not match extrinsic '
+                f'source_frame {expected!r}'
+            )
+
+
+def project_camera_points(
+    points_cam: np.ndarray,
+    camera: CameraModel,
+) -> np.ndarray:
+    """Project camera-frame points with the camera's complete distortion model."""
+    points = np.asarray(points_cam, dtype=np.float64).reshape(-1, 3)
+    if len(points) == 0:
+        return np.empty((0, 2), dtype=np.float64)
+    uv, _jacobian = cv2.projectPoints(
+        points,
+        np.zeros(3, dtype=np.float64),
+        np.zeros(3, dtype=np.float64),
+        camera.camera_matrix,
+        camera.distortion,
+    )
+    return uv.reshape(-1, 2)
+
+
+def require_projection_frames(
+    transform: Transform,
+    *,
+    image_frame: str,
+    cloud_frame: str,
+) -> None:
+    """Require live image/cloud frames to match an extrinsic transform."""
+    transform.require_source_frame(cloud_frame)
+    actual_image = str(image_frame).strip()
+    if not actual_image:
+        raise ValueError('Image frame_id is empty')
+    if actual_image != transform.target_frame:
+        raise ValueError(
+            f'Image frame {actual_image!r} does not match extrinsic '
+            f'target_frame {transform.target_frame!r}'
+        )
+
 
 def project_points(
     points_xyz: np.ndarray,
@@ -78,12 +128,7 @@ def project_points(
     safe = points_cam[depth_mask]
     if safe.size == 0:
         return np.empty((0, 2), dtype=np.float64), depth_mask
-    fx = camera.camera_matrix[0, 0]
-    fy = camera.camera_matrix[1, 1]
-    cx = camera.camera_matrix[0, 2]
-    cy = camera.camera_matrix[1, 2]
-    uv = np.column_stack((fx * safe[:, 0] / safe[:, 2] + cx,
-                          fy * safe[:, 1] / safe[:, 2] + cy))
+    uv = project_camera_points(safe, camera)
     inside = (
         (uv[:, 0] >= 0)
         & (uv[:, 0] < camera.width)
@@ -120,10 +165,5 @@ def reprojection_errors(
 ) -> np.ndarray:
     """Return pixel reprojection errors for selected correspondence pairs."""
     points_cam = transform.transform_points(lidar_xyz)
-    fx = camera.camera_matrix[0, 0]
-    fy = camera.camera_matrix[1, 1]
-    cx = camera.camera_matrix[0, 2]
-    cy = camera.camera_matrix[1, 2]
-    uv = np.column_stack((fx * points_cam[:, 0] / points_cam[:, 2] + cx,
-                          fy * points_cam[:, 1] / points_cam[:, 2] + cy))
+    uv = project_camera_points(points_cam, camera)
     return np.linalg.norm(np.asarray(image_uv, dtype=np.float64) - uv, axis=1)

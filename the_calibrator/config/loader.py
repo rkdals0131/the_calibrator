@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+import os
 from pathlib import Path
 from typing import Any
 
@@ -47,13 +48,30 @@ def _load_yaml(path: Path) -> dict[str, Any]:
     return data
 
 
-def _resolve_storage_root(sensors: dict[str, Any], package_root: Path) -> dict[str, Any]:
-    """Resolve relative calibration storage paths under the package root."""
+def _resolve_storage_root(
+    sensors: dict[str, Any],
+    package_root: Path,
+    calib_dir: str | Path | None = None,
+) -> dict[str, Any]:
+    """Resolve calibration data outside installed package code by default."""
     storage = sensors.setdefault('storage', {})
-    root = Path(storage.get('root_dir', 'calib_data'))
-    if not root.is_absolute():
-        root = package_root / root
+    configured = calib_dir or os.environ.get('THE_CALIBRATOR_DATA_DIR')
+    if configured is None:
+        configured = storage.get('root_dir')
+    if configured:
+        root = Path(configured).expanduser()
+        if not root.is_absolute():
+            raise ValueError(
+                'storage.root_dir must be absolute; use --calib-dir or '
+                'THE_CALIBRATOR_DATA_DIR'
+            )
+    else:
+        xdg_data = Path(
+            os.environ.get('XDG_DATA_HOME', Path.home() / '.local' / 'share')
+        ).expanduser()
+        root = xdg_data / PACKAGE_NAME
     storage['root_dir'] = str(root)
+    storage['legacy_root_dir'] = str(package_root / 'calib_data')
     return sensors
 
 
@@ -61,6 +79,7 @@ def load_config_set(
     sensors_path: str | Path | None = None,
     calibration_path: str | Path | None = None,
     vehicle_view_path: str | Path | None = None,
+    calib_dir: str | Path | None = None,
 ) -> ConfigSet:
     """Load the sensors, calibration, and vehicle-view config files."""
     share = _package_share_dir()
@@ -73,7 +92,9 @@ def load_config_set(
     vehicle_view_file = (
         Path(vehicle_view_path) if vehicle_view_path else config_dir / 'vehicle_view.yaml'
     )
-    sensors = _resolve_storage_root(_load_yaml(sensors_file), package_root)
+    sensors = _resolve_storage_root(
+        _load_yaml(sensors_file), package_root, calib_dir=calib_dir
+    )
     return ConfigSet(
         sensors=sensors,
         calibration=_load_yaml(calibration_file),

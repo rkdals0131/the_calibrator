@@ -6,6 +6,8 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any
 
+from the_calibrator.storage.artifacts import bound_artifact, load_latest_run
+
 
 def calibration_root(sensors_config: dict[str, Any]) -> Path:
     """Return the configured calibration data directory."""
@@ -34,7 +36,15 @@ def latest_calibration_path(
 ) -> Path:
     """Return the newest timestamped calibration YAML path."""
     root = calibration_root(sensors_config)
+    pointer = root / 'latest' / f'{camera}_{kind}.yaml'
+    if pointer.exists():
+        run = load_latest_run(root, camera, kind)
+        return bound_artifact(run, f'{kind}_artifact', f'{kind}_sha256')
     matches = sorted(root.glob(f'{camera}_{kind}_*.yaml'))
+    if not matches:
+        legacy_root = sensors_config.get('storage', {}).get('legacy_root_dir')
+        if legacy_root:
+            matches = sorted(Path(legacy_root).glob(f'{camera}_{kind}_*.yaml'))
     if not matches:
         raise FileNotFoundError(
             f'No {camera} {kind} YAML found under {root}; pass an explicit path'

@@ -72,5 +72,7 @@ sync:
   slop_sec: 0.05
 
 storage:
-  root_dir: calib_data
+  # null uses $XDG_DATA_HOME/the_calibrator (normally ~/.local/share/the_calibrator).
+  # Override with --calib-dir or THE_CALIBRATOR_DATA_DIR.
+  root_dir:
   yaml_float_precision: 8
