@@ -6,13 +6,9 @@ charuco:
   square_length_m: 0.06
   marker_length_m: 0.045
   dictionary: DICT_5X5_50
-  board_frame: charuco_board_cv
 
 focus:
-  score_direction: higher_is_better
   roi_mode: full_image
-  plot_window_sec: 30.0
-  normalization: rolling_percentile
   weights:
     laplacian_var: 0.35
     tenengrad: 0.25
@@ -21,19 +17,7 @@ focus:
     charuco_corner_count: 0.10
     charuco_corner_quality: 0.10
 
-fov_estimator:
-  enabled: true
-  mode: charuco_lidar_soft_constraint
-  hold_last_valid: true
-  principal_point_mode: image_center_or_last_intrinsic
-  lidar_board_distance:
-    enabled: true
-    method: board_plane_fit
-    fallback: none
-
 intrinsic:
-  live_only: true
-  primary_model: pinhole_plumb_bob
   min_captures: 10
   quality_labels:
     good_rms_px: 0.5
@@ -62,18 +46,12 @@ intrinsic:
 
 extrinsic:
   min_correspondences: 6
-  recommended_correspondences: 10
   ransac_reprojection_error_px: 5.0
   quality:
     max_mean_error_px: 5.0
     max_p95_error_px: 8.0
     min_inlier_ratio: 0.7
     min_positive_depth_ratio: 1.0
-  save_inverse_transform: false
-  output_primary_direction: camera_optical_from_lidar
-  allow_environment_points: true
-  allow_charuco_points: true
-  manual_transform_slider_refine: false
 
 projection:
   min_depth_m: 0.2

@@ -1,42 +1,16 @@
 # config/sensors.yaml
-
-ros:
-  distro: humble
-  package_name: the_calibrator
+#
+# Only keys the tools actually read belong here. Image resolution, pixel
+# format, FPS, and exposure are owned by the camera ROS driver; the tools read
+# the live image size from the stream and the calibrated size from the
+# intrinsic artifact.
 
 images:
-  resolution:
-    width: 1600
-    height: 1200
-  internal_color_order: bgr8
   image_transport: compressed  # raw | compressed
-
-  v4l2:
-    left:
-      device: /dev/video4
-      width: 1600
-      height: 1200
-      fps: 20
-      fourcc: MJPG
-      auto_exposure: false
-      exposure: 156
-      gain: 0
-      power_line_frequency: 2
-    right:
-      device: /dev/video2
-      width: 1600
-      height: 1200
-      fps: 20
-      fourcc: MJPG
-      auto_exposure: false
-      exposure: 156
-      gain: 0
-      power_line_frequency: 2
 
   left:
     raw_topic: /perception/camera/left/source/image_raw
     compressed_topic: /perception/camera/left/source/image_raw/compressed
-    camera_info_topic: /perception/camera/left/source/camera_info
     optical_frame: left_cam_optical_frame
     qos:
       reliability: best_effort
@@ -47,7 +21,6 @@ images:
   right:
     raw_topic: /perception/camera/right/source/image_raw
     compressed_topic: /perception/camera/right/source/image_raw/compressed
-    camera_info_topic: /perception/camera/right/source/camera_info
     optical_frame: right_cam_optical_frame
     qos:
       reliability: best_effort
@@ -57,8 +30,8 @@ images:
 
 lidar:
   points_topic: /ouster/points
-  preferred_frame: os_sensor
-  cloud_frame_from_msg: true
+  # os_lidar is rotated 180 deg about z relative to os_sensor; the driver must
+  # publish point_cloud_frame=os_lidar. See docs/CONVENTIONS.md section 1.
   expected_cloud_frame: os_lidar
   qos:
     reliability: best_effort
@@ -67,7 +40,6 @@ lidar:
     depth: 5
 
 sync:
-  mode: approximate
   queue_size: 20
   slop_sec: 0.05
 
@@ -75,4 +47,3 @@ storage:
   # null uses $XDG_DATA_HOME/the_calibrator (normally ~/.local/share/the_calibrator).
   # Override with --calib-dir or THE_CALIBRATOR_DATA_DIR.
   root_dir:
-  yaml_float_precision: 8

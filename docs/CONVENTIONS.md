@@ -65,16 +65,14 @@ source는 `left_cam_optical_frame`, target은 `right_cam_optical_frame`입니다
 ```text
 /perception/camera/left/source/image_raw
 /perception/camera/left/source/image_raw/compressed
-/perception/camera/left/source/camera_info
 
 /perception/camera/right/source/image_raw
 /perception/camera/right/source/image_raw/compressed
-/perception/camera/right/source/camera_info
 
 /ouster/points
 ```
 
-한 카메라의 raw/compressed/camera_info는 `/perception/camera/<side>/source/` 아래에 둡니다. `images.image_transport`가 `raw`면 `sensor_msgs/msg/Image`, `compressed`면 `sensor_msgs/msg/CompressedImage`를 구독합니다.
+한 카메라의 raw/compressed는 `/perception/camera/<side>/source/` 아래에 둡니다. `images.image_transport`가 `raw`면 `sensor_msgs/msg/Image`, `compressed`면 `sensor_msgs/msg/CompressedImage`를 구독합니다. 도구는 `camera_info`를 구독하지 않습니다. intrinsic은 이 패키지가 직접 solve해 artifact로 저장하며, 드라이버가 발행하는 `camera_info`를 진실 소스로 쓰지 않습니다.
 
 내부 이미지 표현은 OpenCV BGR `uint8`입니다. raw decoder는 `bgr8`, `rgb8`, `mono8`, `bgra8`, `rgba8`를 이 표현으로 정규화합니다.
 
@@ -85,7 +83,7 @@ Projection 출력:
 /the_calibrator/projection/right/image
 ```
 
-동기화 기본값은 approximate, queue 20, slop 0.05 s이며 도구/launch override가 없는 한 `sensors.yaml` 값을 사용합니다.
+동기화는 항상 `message_filters.ApproximateTimeSynchronizer`를 사용하고 기본값은 queue 20, slop 0.05 s입니다. 도구/launch override가 없는 한 `sensors.yaml`의 `sync` 값을 사용합니다.
 
 ## 3. ChArUco 보드
 
@@ -98,7 +96,6 @@ charuco:
   square_length_m: 0.06
   marker_length_m: 0.045
   dictionary: DICT_5X5_50
-  board_frame: charuco_board_cv
 ```
 
 2026-06-01 실캘리 결과(RMS 0.556 px)에 사용한 규격입니다. `squares_x/y`, 길이, dictionary 중 하나라도 빠지면 config load 이후 board 생성 단계에서 실패합니다. 보드 출력물을 바꾸지 않고 이 값을 바꾸면 corner ID와 3D 좌표 대응이 깨집니다.
