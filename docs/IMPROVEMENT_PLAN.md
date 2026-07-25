@@ -92,7 +92,7 @@
 - [x] 최소 corner 수, corner/ID 개수, ID 범위/중복, 비공선성, image bounds를 capture 시 검사합니다.
 - [x] corner patch Laplacian blur threshold를 검사합니다.
 - [x] center/scale/tilt pose novelty를 검사합니다.
-- [x] V4L2/ROS 경로가 같은 `evaluate_capture()`를 사용합니다.
+- [x] ROS image 입력이 공통 `evaluate_capture()`를 사용합니다.
 
 ### 2.2 live coverage HUD — 완료
 
@@ -147,17 +147,14 @@
 - [x] 이미지/Cloud 번호별 rainbow 색과 marker
 - [x] ID/u,v/x,y,z/residual 표
 - [x] x/y/z ROI CLI/launch 옵션
-- [x] 정지 장면용 N-frame cloud accumulation
 - [x] legacy YAML/CSV를 포함한 correspondence resume
 - [ ] picker에서 임의 기존 점을 직접 선택해 수정하는 편집 UI는 없습니다. 현재는 review의 최악점 삭제와 재캡처를 사용합니다.
 
-### 3.4 시간 동기 정책 — ROS 완료, V4L2 부분
+### 3.4 시간 동기 정책 — 완료
 
 - [x] ROS selected-camera/cloud만 ApproximateTimeSynchronizer로 묶습니다.
 - [x] sample별 image/cloud stamp와 delta를 manifest에 기록합니다.
 - [x] delta가 config slop을 넘으면 sample을 거부합니다.
-- [x] V4L2 화면에 `STATIONARY SCENE ONLY`를 상시 표시합니다.
-- [ ] V4L2 camera의 host monotonic timestamp와 cloud age를 실제 비교하지 않습니다. 현재 metadata에는 cloud stamp가 양쪽 값으로 기록됩니다.
 
 ### 3.5 단안 solve의 양안 결합 제거 — 완료
 
@@ -171,22 +168,31 @@
 - [x] `calib_data/archive_260601` 이름으로 과거 오타를 정리했습니다.
 - [x] 활성/보관 문서 경계를 `docs/archive/`로 정리했습니다.
 
+2026-07-25 리뷰에서 발견한 결함: 기록된 `static_transform_publisher` 명령이 frame을 `source target` 순으로 넘겨 **역변환을 발행**하고 있었습니다. tf2는 `<parent> <child>`를 T_parent_from_child로 해석하므로 parent가 `target_frame`(카메라 optical)이어야 합니다. `os_lidar`가 `os_sensor` 대비 180° 회전된 frame이라 뒤집힌 명령과 정상 명령 둘 다 ~180° 성분을 포함해 육안 구분이 되지 않았습니다.
+
+- [x] `static_transform_command()`로 분리하고 parent/child 순서를 수정했습니다.
+- [x] `test_static_transform_command_publishes_target_from_source`가 순서를 고정합니다.
+- [x] YAML에 `static_transform_parent_frame`/`static_transform_child_frame`를 함께 기록합니다.
+- [x] `docs/CONVENTIONS.md` 1절에 tf2 인자 의미와 `os_lidar` 규약을 기록했습니다.
+- 기존 산출물 영향 없음: legacy `calib_data/*.yaml`에는 이 필드가 없고, 잘못된 명령을 담은 run은 존재하지 않았습니다.
+
 ## 4. P1 운영성
 
 ### 4.1 focus pipeline — 구조 개선 완료, 실기 성능 검증 미완료
 
-- [x] 카메라별 capture worker와 analysis worker를 분리했습니다.
+- [x] ROS callback executor와 카메라별 analysis worker를 display thread에서 분리했습니다.
+- [x] focus 구독은 depth 1로 제한해 middleware backlog 대신 newest frame을 받습니다.
 - [x] pending 분석은 newest frame 하나로 교체합니다.
 - [x] 분석 이미지는 0.25–0.5 scale, full/center/ChArUco ROI를 지원합니다.
 - [x] spatial metric, FFT, ChArUco detection rate를 분리했습니다.
 - [x] display FPS와 analysis FPS를 별도로 표시합니다.
 - [x] ROI 좌표 remap/worker/rate-limit 테스트가 있습니다.
-- [ ] 실제 `/dev/video2`, `/dev/video4`에서 지속 FPS/CPU와 장시간 안정성을 측정하지 않았습니다.
+- [ ] 실제 좌·우 source image topic에서 지속 FPS/CPU와 장시간 안정성을 측정하지 않았습니다.
 
 ### 4.2 의존성 명세 — 완료, lockfile 없음
 
-- [x] `package.xml`에 ROS, OpenCV, NumPy, PyYAML, PySide6, Open3D, V4L2 실행 의존성이 있습니다.
-- [x] `setup.py`에 `gui`, `extrinsic-picker`, `dev`, `test` extras가 있습니다.
+- [x] `package.xml`에 ROS, OpenCV, NumPy, PyYAML, rich, Open3D 실행 의존성이 있습니다.
+- [x] `setup.py`에 `extrinsic-picker`, `dev`, `test` extras가 있습니다.
 - [ ] uv/pip reproducible lockfile은 없습니다.
 
 ### 4.3 storage 위치 — 완료
@@ -213,7 +219,7 @@
 ### 5.1 extrinsic 모듈 분해 — 대부분 완료
 
 - [x] `tools/extrinsic_calibrator.py`를 호환 facade로 줄였습니다.
-- [x] session, solver service, ROS capture, V4L2 cloud capture, image picker 모듈을 만들었습니다.
+- [x] session, solver service, ROS capture, image picker 모듈을 만들었습니다.
 - [x] Open3D cloud picker와 immutable artifact writer를 독립 모듈로 분리했습니다.
 - [x] core session/solver는 UI 없이 테스트할 수 있습니다.
 - [ ] `extrinsic/cli.py`에는 review UI와 전체 흐름 orchestration이 남아 있어 추가 분해 여지가 있습니다.
@@ -261,13 +267,12 @@ CI:
 
 ### 다음 구현 우선순위
 
-1. V4L2 camera host timestamp와 cloud age gate
-2. stereo immutable run, quality/latest, epipolar/rectification 검증
-3. `calib_home`에 stereo와 실제 final-verification 기록 추가
-4. extrinsic full-cloud 즉시 overlay와 임의 correspondence 편집
-5. `extrinsic/cli.py` 남은 picker/capture orchestration 분리
-6. focus 실기 FPS/CPU 기준 확정과 장시간 실행 측정
-7. 새 GitHub CI workflow의 원격 green 확인과 필요 시 dependency 보정
+1. stereo immutable run, quality/latest, epipolar/rectification 검증
+2. `calib_home`에 stereo와 실제 final-verification 기록 추가
+3. extrinsic full-cloud 즉시 overlay와 임의 correspondence 편집
+4. `extrinsic/cli.py` 남은 picker/capture orchestration 분리
+5. focus 실기 FPS/CPU 기준 확정과 장시간 실행 측정
+6. 새 GitHub CI workflow의 원격 green 확인과 필요 시 dependency 보정
 
 ## 8. 릴리스/승격 기준
 
