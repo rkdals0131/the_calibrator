@@ -337,18 +337,6 @@ def _extended_pass(outputs: tuple, input_indices: list[int]) -> _CalibrationPass
     )
 
 
-def _charuco_points_for_calibrate_camera(
-    all_charuco_corners: list[np.ndarray],
-    all_charuco_ids: list[np.ndarray],
-    board: object,
-) -> tuple[list[np.ndarray], list[np.ndarray]]:
-    """Map ChArUco corner ids to object/image points."""
-    object_points, image_points, _indices = _charuco_views(
-        all_charuco_corners, all_charuco_ids, board
-    )
-    return object_points, image_points
-
-
 def _charuco_views(
     all_charuco_corners: list[np.ndarray],
     all_charuco_ids: list[np.ndarray],

@@ -141,22 +141,6 @@ def project_points(
     return uv[inside], full_mask
 
 
-def draw_projection_overlay(
-    image_bgr: np.ndarray,
-    points_xyz: np.ndarray,
-    camera: CameraModel,
-    transform: Transform,
-    min_depth_m: float = 0.2,
-) -> tuple[np.ndarray, int]:
-    """Draw projected cloud points onto an image and return point count."""
-    overlay = image_bgr.copy()
-    uv, _mask = project_points(points_xyz, camera, transform, min_depth_m)
-    for u, v in uv.astype(int):
-        cv2.circle(overlay, (int(u), int(v)), 1, (0, 255, 255), -1,
-                   lineType=cv2.LINE_AA)
-    return overlay, int(len(uv))
-
-
 def reprojection_errors(
     image_uv: np.ndarray,
     lidar_xyz: np.ndarray,

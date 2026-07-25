@@ -106,7 +106,8 @@ def test_extrinsic_solve_publishes_accepted_immutable_run(tmp_path):
 def test_tool_modules_import():
     """All console script modules import without executing their workflows."""
     modules = [
-        'the_calibrator.tools.fov_simulator',
+        'the_calibrator.tools.calib_home',
+        'the_calibrator.tools.calib_home_ui',
         'the_calibrator.tools.intrinsic_calibrator',
         'the_calibrator.tools.live_focus_fov',
         'the_calibrator.tools.projection_debugger',
@@ -128,44 +129,23 @@ def test_intrinsic_save_key_debounce(monkeypatch):
     assert intrinsic_calibrator._key_allowed(ord('s'), state)
 
 
-def test_intrinsic_cli_defaults_to_v4l2_source():
-    """Intrinsic launch-first entry uses direct V4L2 capture by default."""
+def test_intrinsic_cli_has_only_ros_image_input():
+    """Intrinsic no longer exposes direct camera source or setting overrides."""
     args = intrinsic_calibrator._parse_args([])
-    assert args.source == 'v4l2'
+    for name in ('source', 'device', 'width', 'height', 'fps', 'fourcc',
+                 'exposure', 'gain'):
+        assert not hasattr(args, name)
 
 
-def test_extrinsic_cli_accepts_v4l2_source_overrides():
-    """Extrinsic can select direct V4L2 image capture from launch/CLI."""
+def test_extrinsic_cli_has_only_synchronized_ros_input():
+    """Extrinsic no longer exposes V4L2 or latest-cloud capture controls."""
     args = extrinsic_calibrator._parse_args([
         '--camera', 'right',
-        '--source', 'v4l2',
-        '--device', '/dev/video2',
-        '--width', '1600',
-        '--height', '1200',
-        '--fps', '20',
-        '--fourcc', 'MJPG',
-        '--exposure', '156',
-        '--gain', '0',
     ])
     assert args.camera == 'right'
-    assert args.source == 'v4l2'
-    assert args.device == '/dev/video2'
-    assert args.width == 1600
-    assert args.height == 1200
-    assert args.fps == 20.0
-    assert args.fourcc == 'MJPG'
-    assert args.exposure == 156
-    assert args.gain == 0
-
-
-def test_intrinsic_default_output_is_flat_timestamp_yaml(tmp_path):
-    """Intrinsic default output uses flat timestamped YAML files."""
-    output = intrinsic_calibrator._default_output(
-        {'storage': {'root_dir': str(tmp_path)}}, 'left'
-    )
-    assert output.parent == tmp_path
-    assert output.name.startswith('left_intrinsic_')
-    assert output.suffix == '.yaml'
+    for name in ('source', 'device', 'width', 'height', 'fps', 'fourcc',
+                 'exposure', 'gain', 'cloud_accumulation_frames'):
+        assert not hasattr(args, name)
 
 
 def test_extrinsic_mouse_wheel_delta_fallback(monkeypatch):

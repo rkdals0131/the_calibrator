@@ -43,6 +43,12 @@ import rclpy
 from rclpy.node import Node
 from sensor_msgs.msg import CompressedImage, Image
 
+from the_calibrator.calibration.diagnostics import (
+    intrinsic_debug_artifacts,
+    intrinsic_std_summary,
+    render_undistort_preview,
+    reprojection_stats,
+)
 from the_calibrator.calibration.intrinsic import (
     calibrate_charuco_pinhole,
     camera_info_yaml,
@@ -57,22 +63,15 @@ from the_calibrator.charuco.quality import (
     capture_gate_config_from_mapping,
     evaluate_capture,
 )
-from the_calibrator.config.loader import load_config_set
+from the_calibrator.config.loader import configured_image_topic, load_config_set
 from the_calibrator.ros.image_subscriber import (
     decode_compressed_image,
     decode_raw_image,
 )
 from the_calibrator.ros.qos import qos_profile
-from the_calibrator.storage.calibration_paths import (
-    timestamped_calibration_path,
-)
 from the_calibrator.storage.artifacts import publish_intrinsic_run
 from the_calibrator.storage.calibration_paths import calibration_root
 from the_calibrator.storage.yaml_io import write_yaml
-from the_calibrator.video.v4l2_capture import (
-    OpenCvV4L2Camera,
-    settings_from_config,
-)
 
 
 SAVE_KEY_COOLDOWN_SEC = 2.0
@@ -82,7 +81,7 @@ CAPTURE_FLASH_SEC = 0.6
 
 @dataclass
 class CaptureSession:
-    """Accepted intrinsic observations shared by ROS and V4L2 modes."""
+    """Accepted intrinsic observations from the configured ROS image topic."""
 
     corners: list = field(default_factory=list)
     ids: list = field(default_factory=list)
@@ -97,11 +96,6 @@ def _configure_stdout() -> None:
         sys.stdout.reconfigure(line_buffering=True)
     except AttributeError:
         pass
-
-
-def _console_log(message: str) -> None:
-    """Print one operator-facing log line without launch buffering delays."""
-    print(message, flush=True)
 
 
 def _key_allowed(key: int, key_state: dict[int, float]) -> bool:
@@ -122,13 +116,11 @@ class IntrinsicImageNode(Node):
         super().__init__('the_calibrator_intrinsic')
         images = sensors_config.get('images', {})
         camera_config = images.get(camera, {})
-        transport = str(images.get('image_transport', 'raw')).lower()
+        transport, self.topic = configured_image_topic(sensors_config, camera)
         msg_type = CompressedImage if transport == 'compressed' else Image
-        topic_key = 'compressed_topic' if transport == 'compressed' else 'raw_topic'
         self.transport = transport
         self.latest_image = None
         self.latest_meta = {}
-        self.topic = camera_config.get(topic_key, f'/{camera}/image_raw')
         self.create_subscription(
             msg_type,
             self.topic,
@@ -155,26 +147,13 @@ def _parse_args(argv: list[str]) -> argparse.Namespace:
     """Parse command-line arguments."""
     parser = argparse.ArgumentParser()
     parser.add_argument('--camera', choices=['left', 'right'], default='left')
-    parser.add_argument('--source', choices=['v4l2', 'ros'], default='v4l2')
     parser.add_argument('--sensors-config', default=None)
     parser.add_argument('--calibration-config', default=None)
     parser.add_argument('--output', default=None)
     parser.add_argument('--calib-dir', default=None)
     parser.add_argument('--min-captures', type=int, default=None)
-    parser.add_argument('--device', default=None)
-    parser.add_argument('--width', type=int, default=None)
-    parser.add_argument('--height', type=int, default=None)
-    parser.add_argument('--fps', type=float, default=None)
-    parser.add_argument('--fourcc', default=None)
-    parser.add_argument('--exposure', type=int, default=None)
-    parser.add_argument('--gain', type=int, default=None)
     args, _unknown = parser.parse_known_args(argv)
     return args
-
-
-def _default_output(sensors_config: dict, camera: str) -> Path:
-    """Return the default intrinsic output path."""
-    return timestamped_calibration_path(sensors_config, camera, 'intrinsic')
 
 
 def _coverage_config(calibration_config: dict) -> tuple:
@@ -370,19 +349,6 @@ def _display_frame(frame, detector, detection, capture_flash: dict) -> object:
     return detector.draw(frame, detection)
 
 
-def _v4l2_overrides(args: argparse.Namespace) -> dict[str, object]:
-    """Return V4L2 setting overrides from command-line args."""
-    return {
-        'device': args.device,
-        'width': args.width,
-        'height': args.height,
-        'fps': args.fps,
-        'fourcc': args.fourcc,
-        'exposure': args.exposure,
-        'gain': args.gain,
-    }
-
-
 def _save(args: argparse.Namespace, sensors_config: dict, calibration_config: dict,
           board, session: CaptureSession):
     """Run ChArUco calibration and save a YAML result."""
@@ -403,10 +369,17 @@ def _save(args: argparse.Namespace, sensors_config: dict, calibration_config: di
     data = camera_info_yaml(result, f'{args.camera}_camera')
     data['calibration_date'] = datetime.now().strftime('%Y-%m-%d %H:%M:%S')
     data['charuco'] = calibration_config.get('charuco', {})
-    data['corner_coverage_heatmap'] = corner_coverage_heatmap(
-        session.corners, session.image_size
-    )
+    heatmap = corner_coverage_heatmap(session.corners, session.image_size)
+    data['corner_coverage_heatmap'] = heatmap
     data['captured_frame_count'] = len(session.frames)
+    stats = reprojection_stats(result.per_view_errors_px)
+    if stats is not None:
+        data['reprojection_error_stats'] = stats.as_yaml()
+    std_summary = intrinsic_std_summary(
+        result.camera.camera_matrix, result.std_deviations_intrinsics
+    )
+    if std_summary:
+        data['intrinsic_std_summary'] = std_summary
     save_frames = bool(intrinsic.get('save_capture_frames', False))
     data['capture_frames_saved'] = save_frames
     extra_artifacts = {}
@@ -417,6 +390,20 @@ def _save(args: argparse.Namespace, sensors_config: dict, calibration_config: di
                 raise OSError(f'Failed to encode captured frame {index}')
             extra_artifacts[f'captures/{index:03d}.png'] = encoded.tobytes()
         data['capture_frames_directory'] = 'captures'
+    extra_artifacts.update(intrinsic_debug_artifacts(
+        session.corners,
+        session.ids,
+        board,
+        result,
+        heatmap,
+        session.frames[-1] if session.frames else None,
+        view_error_threshold_px=float(
+            intrinsic.get('outlier_rejection', {}).get(
+                'max_view_error_px', 1.5
+            )
+        ),
+    ))
+    data['debug_images_directory'] = 'debug'
     _heatmap, readiness = _coverage_snapshot(
         session, args, calibration_config, session.image_size
     )
@@ -438,22 +425,9 @@ def _save(args: argparse.Namespace, sensors_config: dict, calibration_config: di
 
 def _show_undistort_preview(frame, result) -> None:
     """Show the just-solved original and undistorted image side by side."""
-    undistorted = cv2.undistort(
-        frame,
-        result.camera.camera_matrix,
-        result.camera.distortion,
-    )
-    original = frame.copy()
-    cv2.putText(original, 'original', (12, 28), cv2.FONT_HERSHEY_SIMPLEX,
-                0.7, (0, 255, 255), 2, lineType=cv2.LINE_AA)
-    cv2.putText(undistorted, 'undistorted', (12, 28),
-                cv2.FONT_HERSHEY_SIMPLEX, 0.7, (0, 255, 0), 2,
-                lineType=cv2.LINE_AA)
+    preview = render_undistort_preview(frame, result.camera)
     cv2.namedWindow('the_calibrator undistort preview', cv2.WINDOW_NORMAL)
-    cv2.imshow(
-        'the_calibrator undistort preview',
-        np.hstack((original, undistorted)),
-    )
+    cv2.imshow('the_calibrator undistort preview', preview)
 
 
 def _handle_key(args: argparse.Namespace, configs, board, frame,
@@ -514,6 +488,7 @@ def _handle_key(args: argparse.Namespace, configs, board, frame,
                     session,
                 )
                 logger(f'Intrinsic calibration saved to {path}')
+                logger(f'Debug images: {path.parent / "debug"}')
                 logger(
                     f'RMS={result.rms_px:.4f}px '
                     f'quality={result.quality_label} '
@@ -531,65 +506,6 @@ def _handle_key(args: argparse.Namespace, configs, board, frame,
     elif key in (27, ord('q')):
         return True
     return False
-
-
-def _run_v4l2(args: argparse.Namespace, configs, board, detector) -> int:
-    """Run intrinsic calibration from a direct V4L2 camera."""
-    settings = settings_from_config(
-        configs.sensors, args.camera, _v4l2_overrides(args)
-    )
-    camera = OpenCvV4L2Camera(settings)
-    negotiated = camera.negotiated
-    print(
-        f'Opened {negotiated.device}: {negotiated.width}x{negotiated.height} '
-        f'@ {negotiated.fps:.1f} {negotiated.fourcc}',
-        flush=True,
-    )
-    window = f'the_calibrator {args.camera} intrinsic'
-    cv2.namedWindow(window, cv2.WINDOW_NORMAL)
-    session = CaptureSession()
-    gate_config = capture_gate_config_from_mapping(configs.calibration)
-    key_state = {}
-    capture_flash = {}
-    display = configs.calibration.get('intrinsic', {}).get('display', {})
-    display_state = {'show_hud': bool(display.get('show_coverage_hud', True))}
-    try:
-        while True:
-            frame = camera.read()
-            if frame is None:
-                _console_log('Camera read failed')
-                key = cv2.waitKey(1) & 0xFF
-                if key in (27, ord('q')):
-                    return 1
-                continue
-            detection = detector.detect(frame)
-            gate = evaluate_capture(
-                frame,
-                detection,
-                board,
-                gate_config,
-                session.poses,
-                session.image_size,
-            )
-            display = _display_frame(frame, detector, detection, capture_flash)
-            cv2.imshow(window, _overlay(
-                display,
-                args.camera,
-                session,
-                gate,
-                args,
-                configs.calibration,
-                display_state['show_hud'],
-            ))
-            done = _handle_key(
-                args, configs, board, frame, detection, gate, session,
-                _console_log, key_state, capture_flash, display_state,
-            )
-            if done:
-                return 0
-    finally:
-        camera.release()
-        cv2.destroyAllWindows()
 
 
 def _run_ros(args: argparse.Namespace, configs, board, detector) -> int:
@@ -661,9 +577,7 @@ def main(argv: list[str] | None = None) -> int:
     board_config = config_from_mapping(configs.calibration)
     board = create_board(board_config)
     detector = CharucoDetector(board)
-    if args.source == 'ros':
-        return _run_ros(args, configs, board, detector)
-    return _run_v4l2(args, configs, board, detector)
+    return _run_ros(args, configs, board, detector)
 
 
 if __name__ == '__main__':

@@ -147,16 +147,6 @@ def solve_camera_from_lidar(
     ).transform
 
 
-def correspondence_to_dict(correspondence: Correspondence) -> dict[str, object]:
-    """Serialize a correspondence to YAML-safe data."""
-    return {
-        'id': int(correspondence.id),
-        'image_uv': [float(v) for v in correspondence.image_uv],
-        'lidar_xyz': [float(v) for v in correspondence.lidar_xyz],
-        'source': correspondence.source,
-    }
-
-
 def correspondence_from_dict(data: dict[str, object]) -> Correspondence:
     """Deserialize a correspondence from YAML data."""
     return Correspondence(

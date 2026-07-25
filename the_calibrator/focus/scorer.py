@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import Any
 
 import numpy as np
 
@@ -18,7 +17,6 @@ DEFAULT_WEIGHTS = {
     'fft_high_freq': 0.10,
     'charuco_corner_count': 0.10,
     'charuco_corner_quality': 0.05,
-    'charuco_reprojection': 0.05,
 }
 
 
@@ -93,10 +91,3 @@ def _compress_metrics(metrics: dict[str, float]) -> dict[str, float]:
         else:
             compressed[name] = finite_value
     return compressed
-
-
-def scorer_from_config(config: dict[str, Any]) -> FocusScorer:
-    """Build a focus scorer from calibration config."""
-    focus_config = config.get('focus', {})
-    weights = focus_config.get('weights', DEFAULT_WEIGHTS)
-    return FocusScorer(weights=weights)

@@ -50,8 +50,3 @@ def latest_calibration_path(
             f'No {camera} {kind} YAML found under {root}; pass an explicit path'
         )
     return matches[-1]
-
-
-def latest_correspondence_path(sensors_config: dict[str, Any], camera: str) -> Path:
-    """Return the camera-specific latest correspondence YAML path."""
-    return calibration_root(sensors_config) / f'{camera}_correspondences.yaml'
