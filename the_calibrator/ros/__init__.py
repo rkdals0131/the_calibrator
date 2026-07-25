@@ -1,1 +1,1 @@
-"""ROS 2 bridge helpers for the calibration GUI."""
+"""ROS 2 subscription, QoS, and message decoding helpers."""
