@@ -521,8 +521,10 @@ def _run_ros(args: argparse.Namespace, configs, board, detector) -> int:
     gate_config = capture_gate_config_from_mapping(configs.calibration)
     key_state = {}
     capture_flash = {}
-    display = configs.calibration.get('intrinsic', {}).get('display', {})
-    display_state = {'show_hud': bool(display.get('show_coverage_hud', True))}
+    display_config = configs.calibration.get('intrinsic', {}).get('display', {})
+    display_state = {
+        'show_hud': bool(display_config.get('show_coverage_hud', True))
+    }
     try:
         while rclpy.ok():
             rclpy.spin_once(node, timeout_sec=0.001)
@@ -541,9 +543,11 @@ def _run_ros(args: argparse.Namespace, configs, board, detector) -> int:
                 session.poses,
                 session.image_size,
             )
-            display = _display_frame(frame, detector, detection, capture_flash)
+            display_frame = _display_frame(
+                frame, detector, detection, capture_flash
+            )
             cv2.imshow(window, _overlay(
-                display,
+                display_frame,
                 args.camera,
                 session,
                 gate,

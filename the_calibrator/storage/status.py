@@ -4,11 +4,11 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 import importlib.util
-import os
 from pathlib import Path
 import subprocess
 from typing import Any
 
+from the_calibrator.config.loader import configured_image_topic
 from the_calibrator.storage.artifacts import intrinsic_is_current, load_latest_run
 from the_calibrator.storage.calibration_paths import calibration_root
 
@@ -16,6 +16,9 @@ from the_calibrator.storage.calibration_paths import calibration_root
 OK = 'OK'
 STALE = 'STALE'
 MISSING = 'MISSING'
+
+ENVIRONMENT_COMMAND = 'ros2 doctor --report'
+VERIFICATION_COMMAND = 'ros2 launch the_calibrator debug.launch.py camera:=left'
 
 
 @dataclass(frozen=True)
@@ -36,26 +39,14 @@ class PipelineReport:
     next_command: str
 
 
-def _environment_status(sensors: dict[str, Any]) -> StageStatus:
-    """Check runtime dependencies and configured V4L2 device accessibility."""
-    modules = ('cv2', 'numpy', 'yaml', 'rclpy', 'PySide6', 'open3d')
+def _environment_status(_sensors: dict[str, Any]) -> StageStatus:
+    """Check runtime dependencies used by the calibration tools."""
+    modules = ('cv2', 'numpy', 'yaml', 'rclpy', 'open3d')
     missing_modules = [name for name in modules if importlib.util.find_spec(name) is None]
-    devices = []
-    for side in ('left', 'right'):
-        device = str(
-            sensors.get('images', {}).get('v4l2', {}).get(side, {}).get('device', '')
-        )
-        if device:
-            path = Path(device)
-            if not path.exists():
-                devices.append(f'{device} missing')
-            elif not os.access(path, os.R_OK | os.W_OK):
-                devices.append(f'{device} permission denied')
     failures = [f'python: {", ".join(missing_modules)}'] if missing_modules else []
-    failures.extend(devices)
     if failures:
         return StageStatus('environment', MISSING, '; '.join(failures))
-    return StageStatus('environment', OK, 'dependencies and V4L2 devices available')
+    return StageStatus('environment', OK, 'runtime dependencies available')
 
 
 def _intrinsic_status(
@@ -135,13 +126,12 @@ def _extrinsic_status(
 def required_topics(sensors: dict[str, Any]) -> list[str]:
     """Return the configured topics the verification step actually needs."""
     images = sensors.get('images', {})
-    transport = str(images.get('image_transport', 'raw')).lower()
-    key = 'compressed_topic' if transport == 'compressed' else 'raw_topic'
-    topics = [
-        str(images.get(side, {}).get(key))
-        for side in ('left', 'right')
-        if images.get(side, {}).get(key)
-    ]
+    topics = []
+    if images:
+        topics.extend(
+            configured_image_topic(sensors, side)[1]
+            for side in ('left', 'right')
+        )
     lidar_topic = sensors.get('lidar', {}).get('points_topic')
     if lidar_topic:
         topics.append(str(lidar_topic))
@@ -178,45 +168,53 @@ def scan_pipeline(
     *,
     check_topics: bool = True,
 ) -> PipelineReport:
-    """Scan current state without modifying files and recommend exactly one action."""
+    """
+    Scan current state without modifying files and recommend exactly one action.
+
+    Each calibration stage carries the command that advances it, so the
+    recommendation never depends on a stage's position in the row list or on a
+    lookup keyed by its display name.
+    """
     root = calibration_root(sensors)
     legacy_value = sensors.get('storage', {}).get('legacy_root_dir')
     legacy_root = Path(legacy_value) if legacy_value else None
-    stages = [_environment_status(sensors)]
-    stages.extend(
-        _intrinsic_status(root, side, calibration, legacy_root)
+    environment = _environment_status(sensors)
+    calibration_steps: list[tuple[StageStatus, str]] = [
+        (
+            _intrinsic_status(root, side, calibration, legacy_root),
+            f'ros2 launch the_calibrator intrinsic.launch.py camera:={side}',
+        )
         for side in ('left', 'right')
-    )
-    stages.extend(
-        _extrinsic_status(root, side, calibration, legacy_root)
+    ]
+    calibration_steps.extend(
+        (
+            _extrinsic_status(root, side, calibration, legacy_root),
+            f'ros2 launch the_calibrator extrinsic.launch.py camera:={side}',
+        )
         for side in ('left', 'right')
     )
     topic_detail = topic_summary(sensors) if check_topics else 'not checked'
-    stages.append(StageStatus('verification', STALE, topic_detail))
+    stages = (
+        environment,
+        *(stage for stage, _command in calibration_steps),
+        StageStatus('verification', STALE, topic_detail),
+    )
 
-    commands = {
-        'intrinsic left': 'ros2 launch the_calibrator intrinsic.launch.py camera:=left',
-        'intrinsic right': 'ros2 launch the_calibrator intrinsic.launch.py camera:=right',
-        'extrinsic left': 'ros2 launch the_calibrator extrinsic.launch.py camera:=left',
-        'extrinsic right': 'ros2 launch the_calibrator extrinsic.launch.py camera:=right',
-        'verification': 'ros2 launch the_calibrator debug.launch.py camera:=left',
-    }
-    environment = stages[0]
     if environment.state != OK:
         return PipelineReport(
-            tuple(stages),
+            stages,
             f'Fix environment: {environment.detail}',
-            'v4l2-ctl --list-devices',
+            ENVIRONMENT_COMMAND,
         )
-    for stage in stages[1:5]:
+    for stage, command in calibration_steps:
         if stage.state != OK:
             return PipelineReport(
-                tuple(stages),
+                stages,
                 f'Run {stage.name}: {stage.detail}',
-                commands[stage.name],
+                command,
             )
     return PipelineReport(
-        tuple(stages),
+        stages,
         'Run final visual projection verification',
-        commands['verification'],
+        VERIFICATION_COMMAND,
     )
