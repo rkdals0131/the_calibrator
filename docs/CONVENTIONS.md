@@ -19,7 +19,6 @@ source는 point cloud 좌표계, target은 선택 카메라 optical frame입니�
 left target:   left_cam_optical_frame
 right target:  right_cam_optical_frame
 cloud source:  os_lidar
-preferred LiDAR base: os_sensor
 ```
 
 - `sensors.yaml`의 `lidar.expected_cloud_frame`과 live `PointCloud2.header.frame_id`가 같아야 sample을 받습니다.
@@ -27,6 +26,28 @@ preferred LiDAR base: os_sensor
 - 빈 frame은 저장/투영하지 않습니다.
 - `projection_debugger`는 live image/cloud frame을 extrinsic target/source와 다시 비교합니다.
 - `os_sensor` 기준 결과가 필요해도 실제 TF가 없는 상태에서 임의 transform을 만들지 않습니다. 현재 도구는 TF 합성을 구현하지 않았습니다.
+
+### Ouster `os_lidar`와 `os_sensor`의 180° 차이
+
+이 패키지는 cloud source frame을 **`os_lidar`로 고정**합니다. Ouster 센서에서 두 frame은 같지 않습니다.
+
+```text
+os_lidar = os_sensor 기준 z축 180° yaw + z 오프셋
+           (metadata의 lidar_to_sensor_transform, 회전부는 diag(-1, -1, 1))
+```
+
+인코더 azimuth 0이 하우징 정면의 반대쪽이라서 생기는 차이입니다. 따라서 `os_sensor` +x를 차량 전방으로 장착하면 **`os_lidar`는 +x가 차량 후방, +y가 차량 우측**입니다. 저장된 extrinsic의 `rpy_rad`에 ~180° 성분이 들어 있는 것은 정상입니다.
+
+- 드라이버는 반드시 `point_cloud_frame`을 `os_lidar`로 발행해야 합니다. `ouster-ros`는 릴리스에 따라 이 파라미터 기본값이 달랐던 이력이 있으므로 실차 셋업마다 확인합니다.
+- 이 값을 `os_sensor`로 바꾸면 **기존 accepted extrinsic 전체가 180° 틀어집니다**. 재캘리 없이 바꾸면 안 됩니다.
+- `ExtrinsicSession.append_sample()`의 cloud frame 검사와 `require_projection_frames()`가 정확히 이 오류를 막는 방어선입니다. 두 검사는 제거하지 않습니다.
+- solve 자체는 좌표계 규약과 무관합니다. `solve_camera_from_lidar_with_quality()`는 2D–3D 대응점에서 `T_camera_from_lidar`를 직접 풀고, 180° yaw는 풀린 회전에 흡수됩니다. 규약이 어긋났을 때 문제가 되는 것은 저장된 결과를 **다른 frame의 cloud에 적용**할 때입니다.
+
+### `static_transform_publisher` 인자 순서
+
+`static_transform_publisher x y z qx qy qz qw <parent> <child>`는 **T_parent_from_child**, 즉 `child` 원점의 `parent` 기준 pose를 발행합니다. 저장된 transform은 `p_target = R * p_source + t`이므로 T_target_from_source이고, **parent가 `target_frame`(카메라 optical), child가 `source_frame`(`os_lidar`)** 입니다.
+
+순서를 바꾸면 역변환이 발행됩니다. `os_lidar`처럼 180° 성분이 이미 들어 있는 frame에서는 뒤집힌 결과와 정상 결과 둘 다 "이상해 보이는" 숫자여서 육안으로 구분되지 않으므로, `test_static_transform_command_publishes_target_from_source`가 이 순서를 고정합니다.
 
 Stereo 방향:
 
@@ -135,14 +156,7 @@ VFOV = 2 * atan(image_height / (2 * fy))
 DFOV = 2 * atan(diagonal_px  / (2 * f_avg))
 ```
 
-FOV simulator의 물체 크기 근사:
-
-```text
-fx = image_width / (2 * tan(HFOV / 2))
-object_size_px ~= fx * object_size_m / distance_m
-```
-
-이 근사는 렌즈/배치 판단 보조이며 캘리브레이션 산출물을 대체하지 않습니다.
+FOV 수식은 렌즈/배치 판단 보조이며 캘리브레이션 산출물을 대체하지 않습니다. (FOV simulator는 Gazebo 시각화로 대체되어 제거되었습니다.)
 
 ## 7. run, 상태, provenance
 

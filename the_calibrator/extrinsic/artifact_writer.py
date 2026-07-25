@@ -6,6 +6,7 @@ from pathlib import Path
 
 import numpy as np
 
+from the_calibrator.calibration.diagnostics import extrinsic_debug_artifacts
 from the_calibrator.calibration.extrinsic import Correspondence
 from the_calibrator.extrinsic.session import ExtrinsicSession
 from the_calibrator.extrinsic.solver_service import PreparedExtrinsic
@@ -102,6 +103,26 @@ def correspondence_data(
     }
 
 
+def static_transform_command(transform) -> str:
+    """
+    Render the tf2 command that publishes this solved transform.
+
+    ``static_transform_publisher x y z qx qy qz qw <parent> <child>`` publishes
+    T_parent_from_child: the pose of ``child`` expressed in ``parent``. The
+    solved transform satisfies ``p_target = R * p_source + t``, so it is
+    T_target_from_source and ``target_frame`` must be the parent. Passing the
+    frames in ``source target`` order would publish the inverse transform.
+    """
+    quaternion = rotation_quaternion(transform.rotation)
+    return (
+        'ros2 run tf2_ros static_transform_publisher '
+        f'{transform.translation[0]:.9f} {transform.translation[1]:.9f} '
+        f'{transform.translation[2]:.9f} {quaternion[0]:.9f} '
+        f'{quaternion[1]:.9f} {quaternion[2]:.9f} {quaternion[3]:.9f} '
+        f'{transform.target_frame} {transform.source_frame}'
+    )
+
+
 def extrinsic_data(
     args,
     session: ExtrinsicSession,
@@ -114,13 +135,6 @@ def extrinsic_data(
     matrix = transform_matrix(transform)
     quaternion = rotation_quaternion(transform.rotation)
     rpy = rotation_rpy(transform.rotation)
-    tf_command = (
-        'ros2 run tf2_ros static_transform_publisher '
-        f'{transform.translation[0]:.9f} {transform.translation[1]:.9f} '
-        f'{transform.translation[2]:.9f} {quaternion[0]:.9f} '
-        f'{quaternion[1]:.9f} {quaternion[2]:.9f} {quaternion[3]:.9f} '
-        f'{transform.source_frame} {transform.target_frame}'
-    )
     return {
         'camera': args.camera,
         'source_frame': transform.source_frame,
@@ -144,7 +158,9 @@ def extrinsic_data(
             'residuals_px': solution.errors_px,
             'inlier_indices': solution.inlier_indices,
         },
-        'static_transform_publisher': tf_command,
+        'static_transform_publisher': static_transform_command(transform),
+        'static_transform_parent_frame': transform.target_frame,
+        'static_transform_child_frame': transform.source_frame,
     }
 
 
@@ -175,6 +191,7 @@ def publish_solution(
     )
     data = extrinsic_data(args, session, prepared)
     data['status'] = status
+    data['debug_images_directory'] = 'debug'
     run = publish_extrinsic_run(
         root,
         camera=args.camera,
@@ -183,6 +200,7 @@ def publish_solution(
         extrinsic_data=data,
         status=status,
         sample_metadata=session.sample_dicts(),
+        extra_artifacts=extrinsic_debug_artifacts(data['quality']),
     )
     if args.output:
         write_yaml(Path(args.output), data)

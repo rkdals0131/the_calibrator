@@ -2,12 +2,12 @@
 
 ROS 2 Humble용 오프라인 카메라·LiDAR 캘리브레이션 도구 모음입니다. 주행 중 perception node를 대체하지 않으며, 센서 장착과 렌즈 조정 뒤 작업별 도구를 실행해 결과를 만들고 검토합니다.
 
-- V4L2 좌·우 카메라 focus 분석과 FOV 시뮬레이터
-- ChArUco 기반 단안 intrinsic calibration
+- ROS 좌·우 카메라 live focus 분석 (`live_focus_fov`)
+- ChArUco 기반 단안 intrinsic calibration (+ Kalibr식 품질 통계/디버그 이미지)
 - 동기 ChArUco 관측 기반 stereo calibration (`T_right_from_left`)
 - 수동 2D–3D 대응점 기반 camera–LiDAR extrinsic calibration
 - accepted extrinsic과 그 intrinsic provenance를 사용한 projection 검증
-- run/latest 상태와 다음 작업을 보여 주는 `calib_home`
+- 모든 도구를 실행하는 rich 기반 대화형 허브 `calib_home` (상태/품질 리포트/디버그 이미지)
 
 현재 동작의 상세 구조는 [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md), 좌표·토픽·보드 규약은 [docs/CONVENTIONS.md](docs/CONVENTIONS.md), 남은 개선과 실기 검증은 [docs/IMPROVEMENT_PLAN.md](docs/IMPROVEMENT_PLAN.md)를 참조합니다. `docs/archive/`는 역사적 문서이며 현재 동작의 기준이 아닙니다.
 
@@ -17,7 +17,7 @@ ROS 2 Humble용 오프라인 카메라·LiDAR 캘리브레이션 도구 모음�
 - ROS 2 Humble
 - `ament_python`, native 실행
 - OpenCV, NumPy, PyYAML, ROS 2 Python 패키지
-- GUI: PySide6
+- TUI: rich (`python3-rich`)
 - LiDAR point picker: Open3D
 
 ```bash
@@ -34,22 +34,24 @@ uv venv --system-site-packages .venv
 source .venv/bin/activate
 ```
 
-`setup.py`는 `gui`, `extrinsic-picker`, `dev`, `test` extras를 제공하고 `package.xml`에는 ROS/GUI/Open3D/V4L2 실행 의존성이 명시돼 있습니다. 배포용 lockfile은 아직 없습니다.
+`setup.py`는 `extrinsic-picker`, `dev`, `test` extras를 제공하고 `package.xml`에는 ROS/rich/Open3D 실행 의존성이 명시돼 있습니다. 배포용 lockfile은 아직 없습니다.
 
 ## 빠른 시작
 
-먼저 읽기 전용 상태 대시보드를 확인합니다.
+허브를 실행하면 상태 대시보드와 메뉴가 뜨고, 메뉴에서 각 도구를 바로 실행할 수 있습니다.
 
 ```bash
-calib_home --once
-# 또는 대화형으로 실행
-calib_home
+ros2 run the_calibrator calib_home
+# 읽기 전용 1회 렌더 / JSON 출력
+ros2 run the_calibrator calib_home --once --no-topics
+ros2 run the_calibrator calib_home --json
 ```
 
-대표 실행 순서:
+허브를 거치지 않는 대표 실행 순서:
 
 ```bash
-ros2 launch the_calibrator focus.launch.py
+# 먼저 camera ROS driver가 config/sensors.yaml의 source image topic을 발행해야 합니다.
+ros2 run the_calibrator live_focus_fov
 ros2 launch the_calibrator intrinsic.launch.py camera:=left
 ros2 launch the_calibrator intrinsic.launch.py camera:=right
 ros2 launch the_calibrator stereo.launch.py
@@ -58,7 +60,7 @@ ros2 launch the_calibrator extrinsic.launch.py camera:=right
 ros2 launch the_calibrator debug.launch.py camera:=both
 ```
 
-launch는 `config/sensors.yaml`, `config/calibration.yaml`, `config/vehicle_view.yaml`을 읽습니다. GUI에서 config를 수정하지 않습니다.
+launch는 `config/sensors.yaml`, `config/calibration.yaml`을 읽습니다. 도구에서 config를 수정하지 않습니다.
 
 ## 캘리브레이션 데이터 위치
 
@@ -85,12 +87,14 @@ Intrinsic/extrinsic의 새 저장 구조:
 ├── runs/
 │   ├── <timestamp>_left/
 │   │   ├── intrinsic.yaml
-│   │   └── manifest.yaml
+│   │   ├── manifest.yaml
+│   │   └── debug/                  # coverage/residual/undistort PNG
 │   └── <timestamp>_right/
 │       ├── intrinsic.yaml          # extrinsic에 사용한 복사본
 │       ├── correspondences.yaml
 │       ├── extrinsic.yaml
-│       └── manifest.yaml
+│       ├── manifest.yaml
+│       └── debug/                  # residual_chart.png
 └── latest/
     ├── left_intrinsic.yaml
     ├── right_intrinsic.yaml
@@ -108,19 +112,19 @@ Intrinsic/extrinsic의 새 저장 구조:
 
 ## 도구
 
-### `calibrator_gui` / `live_focus_fov`
+### `live_focus_fov`
 
-좌·우 V4L2 카메라를 각각 capture worker에서 읽고, 최신 프레임만 별도 analysis worker로 넘깁니다. 분석 이미지는 기본 1/2 축소되고 FFT는 기본 3 Hz, ChArUco detection은 기본 8 Hz로 제한됩니다. 화면에는 negotiated 장치/해상도/FPS/FOURCC, focus score, display FPS, analysis FPS, analysis size, ChArUco 상태가 표시됩니다.
+설정된 좌·우 ROS image topic을 구독하고, 카메라별 최신 프레임만 별도 analysis worker로 넘깁니다. 분석 이미지는 기본 1/2 축소되고 FFT는 기본 3 Hz, ChArUco detection은 기본 8 Hz로 제한됩니다. 화면에는 topic/frame, 수신 해상도와 FPS, focus score, display FPS, analysis FPS, analysis size, ChArUco 상태가 표시됩니다.
 
-기본 장치와 노출 값은 `config/sensors.yaml`의 `images.v4l2.left/right`가 진실 소스입니다. `live_focus_fov`는 `--analysis-scale`, `--fft-hz`, `--roi-mode full_image|center|charuco`, `--roi-fraction`으로 분석 부하를 조절할 수 있습니다.
+장치, 해상도, FPS, 픽셀 포맷, 노출 값은 camera ROS driver 설정이 진실 소스입니다. `the_calibrator/config/sensors.yaml`은 소비할 topic과 QoS만 정의합니다. `live_focus_fov`는 `--analysis-scale`, `--fft-hz`, `--roi-mode full_image|center|charuco`, `--roi-fraction`으로 분석 부하를 조절할 수 있습니다.
 
 ### `intrinsic_calibrator`
 
-기본 입력은 V4L2이며 `source:=ros`로 ROS image를 사용할 수 있습니다.
+선택한 카메라의 ROS image topic을 입력으로 사용합니다.
 
 ```bash
 ros2 launch the_calibrator intrinsic.launch.py camera:=left
-ros2 launch the_calibrator intrinsic.launch.py camera:=right source:=ros
+ros2 launch the_calibrator intrinsic.launch.py camera:=right
 ros2 launch the_calibrator intrinsic.launch.py camera:=left calib_dir:=/data/calibration
 ```
 
@@ -134,7 +138,7 @@ ros2 launch the_calibrator intrinsic.launch.py camera:=left calib_dir:=/data/cal
 - `s`: solve, 품질 판정, immutable run 저장
 - `q`/`esc`: 종료
 
-solve는 가능한 OpenCV extended API에서 per-view error와 intrinsic 표준편차를 수집하고, 설정 기준을 넘는 최악의 뷰를 최대 한 번 제거해 재계산합니다. 결과에는 RMS, quality label, per-view error, 표준편차, 제거한 캡처 번호, coverage가 기록되며 solve 직후 original/undistorted preview를 띄웁니다. `intrinsic.save_capture_frames`를 켜면 캡처 PNG도 run 안에 저장합니다.
+solve는 가능한 OpenCV extended API에서 per-view error와 intrinsic 표준편차를 수집하고, 설정 기준을 넘는 최악의 뷰를 최대 한 번 제거해 재계산합니다. 결과에는 RMS, quality label, per-view error, mean/median/p95 통계(`reprojection_error_stats`), fx/fy/cx/cy 불확실도(`intrinsic_std_summary`), 제거한 캡처 번호, coverage가 기록되며 solve 직후 original/undistorted preview를 띄웁니다. 매 solve마다 `runs/<run_id>/debug/`에 coverage heatmap, residual scatter, per-view error chart, undistort preview PNG가 생성됩니다. `intrinsic.save_capture_frames`를 켜면 캡처 PNG도 run 안에 저장합니다.
 
 ### `stereo_calibrator`
 
@@ -148,11 +152,11 @@ ros2 launch the_calibrator stereo.launch.py min_captures:=10
 
 ### `extrinsic_calibrator`
 
-기본 ROS 모드는 선택한 카메라 한 대와 LiDAR만 동기화합니다. `source:=v4l2`는 카메라를 직접 읽고 최신 LiDAR cloud와 짝짓기 때문에 화면에 `STATIONARY SCENE ONLY`를 표시합니다.
+선택한 카메라 한 대와 LiDAR를 ROS header timestamp로 approximate-time 동기화합니다.
 
 ```bash
 ros2 launch the_calibrator extrinsic.launch.py camera:=left
-ros2 launch the_calibrator extrinsic.launch.py camera:=right source:=v4l2
+ros2 launch the_calibrator extrinsic.launch.py camera:=right
 ```
 
 캡처 흐름:
@@ -182,14 +186,24 @@ live image/cloud frame이 extrinsic target/source frame과 다르거나 live 해
 
 ### `calib_home`
 
-파일시스템과 best-effort `ros2 topic list`를 이용하는 읽기 전용 plain-text 대시보드입니다. 환경, left/right intrinsic, left/right extrinsic, 검증 단계를 `OK`/`STALE`/`MISSING`으로 보여 주고 첫 미충족 단계의 명령 하나를 추천합니다.
+파일시스템과 best-effort `ros2 topic list`를 이용하는 rich 기반 대화형 허브입니다. 환경, left/right intrinsic, left/right extrinsic, 검증 단계를 `OK`/`STALE`/`MISSING` 아이콘으로 보여 주고 첫 미충족 단계의 명령을 추천합니다.
 
 ```bash
-calib_home --once --no-topics
-calib_home --calib-dir /data/calibration
+ros2 run the_calibrator calib_home
+ros2 run the_calibrator calib_home --once --no-topics
+ros2 run the_calibrator calib_home --json
+ros2 run the_calibrator calib_home --calib-dir /data/calibration
 ```
 
-대화형 모드에서 Enter를 누르면 표시된 명령 전문을 출력한 뒤 실행하고, `r`은 재스캔, `q`는 종료입니다. 현재 verification row는 실제 육안 확인 완료를 영속화하지 않아 항상 안내 상태입니다.
+메뉴:
+
+- `Enter`: 추천 next action 실행
+- `1`–`5`: intrinsic / extrinsic / stereo / projection 검증 / live focus 실행 (camera·source 프롬프트)
+- `V`: 최신 accepted run의 품질 리포트 (RMS·mean/median/p95, fx/fy/cx/cy ± std, extrinsic 게이트 pass/fail, intrinsic 최신성)
+- `D`: 최신 run의 `debug/*.png` 목록을 보여주고 `xdg-open`으로 열기
+- `H`/`R`/`Q`: 도움말 / 재스캔 / 종료
+
+`--calib-dir`를 지정하면 메뉴에서 실행하는 launch에도 `calib_dir:=...`가 그대로 전달됩니다. 현재 verification row는 실제 육안 확인 완료를 영속화하지 않아 항상 안내 상태입니다.
 
 ## 좌표·토픽·보드
 
@@ -212,6 +226,8 @@ cloud source:  os_lidar (config expected_cloud_frame와 live header.frame_id 일
 /ouster/points
 ```
 
+`os_lidar`는 `os_sensor` 대비 z축 180° 회전된 frame이라 `os_sensor` +x를 차량 전방으로 장착하면 `os_lidar` +x는 차량 후방을 봅니다. 드라이버가 `point_cloud_frame=os_lidar`로 발행해야 하며, 이 값을 바꾸면 기존 extrinsic 전체가 180° 틀어집니다. 자세한 근거와 `static_transform_publisher` 인자 순서는 [docs/CONVENTIONS.md](docs/CONVENTIONS.md) 1절을 참조합니다.
+
 ChArUco 단일 진실 소스는 `config/calibration.yaml`입니다.
 
 ```yaml
@@ -227,10 +243,9 @@ charuco:
 
 ## 아직 필요한 검증
 
-- 실제 `/dev/video2`, `/dev/video4`에서 focus display/analysis FPS 목표 측정
+- 실제 좌·우 source image topic에서 focus display/analysis FPS 목표 측정
 - 실차 ROS topic/frame/QoS로 intrinsic → stereo → extrinsic → projection 전체 happy path 실행
 - 새 quality gate를 통과한 camera–LiDAR 결과의 오버레이 육안 승인 및 정식 TF 승격
-- V4L2 + latest cloud 모드의 host-time 동기 정책 보강
 - stereo의 immutable run/quality/latest 통합
 - 새로 분리한 pure-Python/ROS Humble GitHub CI의 원격 green 확인
 

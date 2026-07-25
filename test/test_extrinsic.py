@@ -7,6 +7,31 @@ from the_calibrator.calibration.extrinsic import (
     solve_camera_from_lidar,
 )
 from the_calibrator.calibration.projection import CameraModel, project_points, Transform
+from the_calibrator.extrinsic.artifact_writer import static_transform_command
+
+
+def test_static_transform_command_publishes_target_from_source():
+    """
+    The tf2 command must name the target frame as parent.
+
+    ``static_transform_publisher x y z qx qy qz qw parent child`` publishes the
+    pose of ``child`` in ``parent``. A solved T_camera_from_lidar therefore has
+    to be published with the camera optical frame as parent; the source/target
+    order would publish the inverse and mirror the sensor offset.
+    """
+    # Camera optical origin sits 1 m along +x of the LiDAR frame, axes aligned,
+    # so p_camera = p_lidar - [1, 0, 0].
+    transform = Transform(
+        rotation=np.eye(3),
+        translation=np.array([-1.0, 0.0, 0.0]),
+        source_frame='os_lidar',
+        target_frame='left_cam_optical_frame',
+    )
+    parts = static_transform_command(transform).split()
+    assert parts[-2:] == ['left_cam_optical_frame', 'os_lidar']
+    # The published translation is the LiDAR origin expressed in the camera
+    # frame, which is -1 m along the camera x axis.
+    assert [float(value) for value in parts[-9:-6]] == [-1.0, 0.0, 0.0]
 
 
 def test_solve_camera_from_lidar_recovers_identity_transform():
