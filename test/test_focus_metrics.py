@@ -10,14 +10,16 @@ import pytest
 from the_calibrator.charuco.detector import CharucoDetection
 from the_calibrator.focus.normalizer import RollingPercentileNormalizer
 from the_calibrator.focus.pipeline import (
-    CameraCaptureWorker,
     FocusAnalysisConfig,
     FocusAnalyzer,
     LatestFrameAnalyzer,
     prepare_analysis_image,
 )
 from the_calibrator.focus.scorer import FocusScorer
-from the_calibrator.tools.live_focus_fov import _analysis_config, _parse_args
+from the_calibrator.tools.live_focus_fov import (
+    _analysis_config,
+    _parse_args,
+)
 
 
 def test_rolling_percentile_normalizer_clips_to_unit_interval():
@@ -116,6 +118,16 @@ def test_live_focus_cli_applies_analysis_rate_and_scale_overrides():
         roi_mode='center',
         roi_fraction=0.6,
     )
+
+
+def test_live_focus_cli_has_no_direct_device_controls():
+    """The focus tool exposes ROS analysis controls, not V4L2 ownership."""
+    args = _parse_args([])
+    removed_controls = (
+        'left_device', 'right_device', 'width', 'height', 'fps', 'fourcc',
+        'exposure', 'gain',
+    )
+    assert all(not hasattr(args, name) for name in removed_controls)
 
 
 def test_focus_analyzer_rate_limits_fft_and_holds_latest_value(monkeypatch):
@@ -230,36 +242,3 @@ def test_latest_frame_analyzer_discards_superseded_pending_frames():
     finally:
         analyzer.release.set()
         worker.stop()
-
-
-def test_camera_capture_lifecycle_stays_on_worker_thread():
-    """Camera open/read/release all stay outside the display thread."""
-    calls = []
-
-    class FakeCamera:
-        negotiated = object()
-
-        def __init__(self):
-            calls.append(('open', threading.get_ident()))
-
-        def read(self):
-            calls.append(('read', threading.get_ident()))
-            time.sleep(0.001)
-            return np.zeros((2, 2, 3), dtype=np.uint8)
-
-        def release(self):
-            calls.append(('release', threading.get_ident()))
-
-    main_thread = threading.get_ident()
-    worker = CameraCaptureWorker(FakeCamera)
-    worker.start()
-    deadline = time.monotonic() + 1.0
-    while worker.latest() is None and time.monotonic() < deadline:
-        time.sleep(0.001)
-    worker.stop()
-    assert worker.latest() is not None
-    worker_threads = {thread_id for _name, thread_id in calls}
-    assert len(worker_threads) == 1
-    assert main_thread not in worker_threads
-    assert calls[0][0] == 'open'
-    assert calls[-1][0] == 'release'

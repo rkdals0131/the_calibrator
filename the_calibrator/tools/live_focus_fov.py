@@ -1,4 +1,4 @@
-"""Standalone OpenCV/V4L2 live focus tool."""
+"""ROS image-topic live focus tool with an OpenCV HUD."""
 
 from __future__ import annotations
 
@@ -13,7 +13,6 @@ from the_calibrator.charuco.board import config_from_mapping, create_board
 from the_calibrator.charuco.detector import CharucoDetector
 from the_calibrator.config.loader import load_config_set
 from the_calibrator.focus.pipeline import (
-    CameraCaptureWorker,
     draw_detection,
     FocusAnalysisConfig,
     FocusAnalysisResult,
@@ -22,10 +21,6 @@ from the_calibrator.focus.pipeline import (
     RateMeter,
 )
 from the_calibrator.focus.scorer import FocusScorer
-from the_calibrator.video.v4l2_capture import (
-    OpenCvV4L2Camera,
-    settings_from_config,
-)
 
 
 def _parse_args(argv: list[str]) -> argparse.Namespace:
@@ -33,14 +28,6 @@ def _parse_args(argv: list[str]) -> argparse.Namespace:
     parser = argparse.ArgumentParser()
     parser.add_argument('--sensors-config', default=None)
     parser.add_argument('--calibration-config', default=None)
-    parser.add_argument('--left-device', default=None)
-    parser.add_argument('--right-device', default=None)
-    parser.add_argument('--width', type=int, default=None)
-    parser.add_argument('--height', type=int, default=None)
-    parser.add_argument('--fps', type=float, default=None)
-    parser.add_argument('--fourcc', default=None)
-    parser.add_argument('--exposure', type=int, default=None)
-    parser.add_argument('--gain', type=int, default=None)
     parser.add_argument('--gamma', type=float, default=1.6)
     parser.add_argument('--detect-hz', type=float, default=8.0)
     parser.add_argument('--analysis-scale', type=float, default=None)
@@ -53,29 +40,19 @@ def _parse_args(argv: list[str]) -> argparse.Namespace:
     return args
 
 
-def _camera(config, side: str, args: argparse.Namespace) -> OpenCvV4L2Camera:
-    """Open one configured camera side."""
-    overrides = {
-        'device': args.left_device if side == 'left' else args.right_device,
-        'width': args.width,
-        'height': args.height,
-        'fps': args.fps,
-        'fourcc': args.fourcc,
-        'exposure': args.exposure,
-        'gain': args.gain,
-    }
-    return OpenCvV4L2Camera(settings_from_config(config, side, overrides))
-
-
 def _draw_overlay(image, side: str, score: float, visible: bool,
-                  negotiated, display_fps: float, analysis_fps: float,
+                  source, receive_fps: float,
+                  display_fps: float, analysis_fps: float,
                   analysis_size: tuple[int, int] | None):
     """Draw focus information on a frame."""
     output = image.copy()
     lines = [
         f'{side}: focus {score * 100.0:5.1f}',
-        f'{negotiated.device} {negotiated.width}x{negotiated.height} '
-        f'@ {negotiated.fps:.1f} {negotiated.fourcc}',
+        f'{source.topic} [{source.transport}]',
+        f'{source.width}x{source.height} {source.encoding} '
+        f'@ {receive_fps:.1f} Hz',
+        f'header: {source.frame_id or "(no frame_id)"} '
+        f'{source.stamp_sec:.6f}',
         f'display fps {display_fps:4.1f}  analysis fps {analysis_fps:4.1f}',
         (
             'analysis: pending'
@@ -110,18 +87,18 @@ def _analysis_config(
 
 
 def main(argv: list[str] | None = None) -> int:
-    """Run the OpenCV live focus tool."""
+    """Run the ROS-backed OpenCV live focus tool."""
+    import rclpy
+    from rclpy.executors import SingleThreadedExecutor
+
+    from the_calibrator.ros.focus_image_source import RosFocusImageNode
+
     args = _parse_args(list(sys.argv[1:] if argv is None else argv))
     configs = load_config_set(args.sensors_config, args.calibration_config)
     board_config = config_from_mapping(configs.calibration)
     expected = (board_config.squares_x - 1) * (board_config.squares_y - 1)
     analysis_config = _analysis_config(configs.calibration, args)
-    capture_workers = {
-        side: CameraCaptureWorker(
-            lambda side=side: _camera(configs.sensors, side, args)
-        )
-        for side in ('left', 'right')
-    }
+    sides = ('left', 'right')
     results: dict[str, FocusAnalysisResult] = {}
     results_lock = threading.Lock()
 
@@ -132,39 +109,47 @@ def main(argv: list[str] | None = None) -> int:
     def report_analysis_error(side: str, exc: Exception) -> None:
         print(f'{side} focus analysis failed: {exc}', file=sys.stderr)
 
-    analysis_workers = {
-        side: LatestFrameAnalyzer(
-            FocusAnalyzer(
-                CharucoDetector(create_board(board_config)),
-                expected,
-                FocusScorer(
-                    weights=configs.calibration.get('focus', {}).get('weights'),
-                    gamma=args.gamma,
-                ),
-                analysis_config,
-            ),
-            lambda result, side=side: store_result(side, result),
-            lambda exc, side=side: report_analysis_error(side, exc),
-        )
-        for side in capture_workers
-    }
-    display_rates = {side: RateMeter() for side in capture_workers}
-    displayed_sequence = {side: -1 for side in capture_workers}
-    reported_errors: dict[str, str | None] = {side: None for side in capture_workers}
-    for worker in capture_workers.values():
-        worker.start()
+    analysis_workers = {}
+    display_rates = {side: RateMeter() for side in sides}
+    displayed_sequence = {side: -1 for side in sides}
+    reported_errors: dict[str, str | None] = {side: None for side in sides}
+    owns_ros_context = not rclpy.ok()
+    image_node = None
+    executor = None
+    spin_thread = None
     try:
-        while True:
-            displayed_any = False
-            for side, worker in capture_workers.items():
-                captured = worker.latest(displayed_sequence[side])
+        if owns_ros_context:
+            rclpy.init(args=None)
+        image_node = RosFocusImageNode(configs.sensors)
+        executor = SingleThreadedExecutor()
+        executor.add_node(image_node)
+        spin_thread = threading.Thread(target=executor.spin, daemon=True)
+        spin_thread.start()
+        analysis_workers = {
+            side: LatestFrameAnalyzer(
+                FocusAnalyzer(
+                    CharucoDetector(create_board(board_config)),
+                    expected,
+                    FocusScorer(
+                        weights=configs.calibration.get('focus', {}).get('weights'),
+                        gamma=args.gamma,
+                    ),
+                    analysis_config,
+                ),
+                lambda result, side=side: store_result(side, result),
+                lambda exc, side=side: report_analysis_error(side, exc),
+            )
+            for side in sides
+        }
+        while rclpy.ok():
+            for side in sides:
+                captured = image_node.latest(side, displayed_sequence[side])
                 if captured is None:
-                    error = worker.error
+                    error = image_node.error(side)
                     if error and error != reported_errors[side]:
-                        print(f'{side} camera: {error}', file=sys.stderr)
+                        print(f'{side} ROS image: {error}', file=sys.stderr)
                         reported_errors[side] = error
                     continue
-                displayed_any = True
                 displayed_sequence[side] = captured.sequence
                 analysis_workers[side].submit(captured.sequence, captured.image)
                 display_fps = display_rates[side].tick()
@@ -181,25 +166,28 @@ def main(argv: list[str] | None = None) -> int:
                         side,
                         0.0 if result is None else result.score.score,
                         False if result is None else result.visible,
-                        captured.negotiated,
+                        captured.source,
+                        captured.capture_fps,
                         display_fps,
                         0.0 if result is None else result.analysis_fps,
                         None if result is None else result.analysis_size,
                     ),
                 )
-            if (
-                not displayed_any
-                and all(worker.finished for worker in capture_workers.values())
-            ):
-                return 1
             key = cv2.waitKey(1) & 0xFF
             if key in (27, ord('q')):
                 return 0
+        return 1
     finally:
-        for worker in capture_workers.values():
-            worker.stop()
         for worker in analysis_workers.values():
             worker.stop()
+        if executor is not None:
+            executor.shutdown(timeout_sec=2.0)
+        if spin_thread is not None:
+            spin_thread.join(timeout=2.0)
+        if image_node is not None:
+            image_node.destroy_node()
+        if owns_ros_context and rclpy.ok():
+            rclpy.shutdown()
         cv2.destroyAllWindows()
 
 

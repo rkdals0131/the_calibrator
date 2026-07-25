@@ -20,7 +20,6 @@ def _append_optional(context, arguments: list[str], launch_name: str,
 def _intrinsic_node(context):
     arguments = [
         '--camera', _launch_value(context, 'camera'),
-        '--source', _launch_value(context, 'source'),
     ]
     _append_optional(context, arguments, 'sensors_config', '--sensors-config')
     _append_optional(context, arguments, 'calibration_config',
@@ -28,13 +27,6 @@ def _intrinsic_node(context):
     _append_optional(context, arguments, 'output', '--output')
     _append_optional(context, arguments, 'calib_dir', '--calib-dir')
     _append_optional(context, arguments, 'min_captures', '--min-captures')
-    _append_optional(context, arguments, 'device', '--device')
-    _append_optional(context, arguments, 'width', '--width')
-    _append_optional(context, arguments, 'height', '--height')
-    _append_optional(context, arguments, 'fps', '--fps')
-    _append_optional(context, arguments, 'fourcc', '--fourcc')
-    _append_optional(context, arguments, 'exposure', '--exposure')
-    _append_optional(context, arguments, 'gain', '--gain')
     return [
         Node(
             package='the_calibrator',
@@ -50,18 +42,10 @@ def generate_launch_description():
     """Create the ROS 2 launch description."""
     return LaunchDescription([
         DeclareLaunchArgument('camera', default_value='left'),  # left | right
-        DeclareLaunchArgument('source', default_value='v4l2'),  # ros | v4l2
         DeclareLaunchArgument('sensors_config', default_value=''),
         DeclareLaunchArgument('calibration_config', default_value=''),
         DeclareLaunchArgument('output', default_value=''),
         DeclareLaunchArgument('calib_dir', default_value=''),
         DeclareLaunchArgument('min_captures', default_value=''),
-        DeclareLaunchArgument('device', default_value=''),
-        DeclareLaunchArgument('width', default_value=''),
-        DeclareLaunchArgument('height', default_value=''),
-        DeclareLaunchArgument('fps', default_value=''),
-        DeclareLaunchArgument('fourcc', default_value=''),
-        DeclareLaunchArgument('exposure', default_value=''),
-        DeclareLaunchArgument('gain', default_value=''),
         OpaqueFunction(function=_intrinsic_node),
     ])

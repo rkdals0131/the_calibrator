@@ -4,35 +4,32 @@
 
 ## 1. 경계와 실행 도구
 
-이 패키지는 센서 장착 뒤 사람이 실행하는 오프라인 도구 모음입니다. 계산 코어는 OpenCV/NumPy 모듈에 두고, ROS/V4L2 capture와 OpenCV/PySide6/Open3D UI가 이를 호출합니다.
+이 패키지는 센서 장착 뒤 사람이 실행하는 오프라인 도구 모음입니다. 계산 코어는 OpenCV/NumPy 모듈에 두고, ROS image/cloud capture와 OpenCV/rich/Open3D UI가 이를 호출합니다. 카메라 장치와 V4L2 제어는 camera ROS driver의 책임입니다.
 
 | console script | launch | 입력 | 주 출력 |
 |---|---|---|---|
-| `calibrator_gui` | `focus.launch.py` | V4L2 left/right | focus/FOV GUI |
-| `live_focus_fov` | - | V4L2 left/right | focus OpenCV HUD |
-| `intrinsic_calibrator` | `intrinsic.launch.py` | V4L2 기본, ROS 선택 | immutable intrinsic run |
+| `live_focus_fov` | - | ROS left/right image | focus OpenCV HUD |
+| `intrinsic_calibrator` | `intrinsic.launch.py` | selected ROS image | immutable intrinsic run + debug PNG |
 | `stereo_calibrator` | `stereo.launch.py` | ROS left+right sync | timestamped stereo YAML |
-| `extrinsic_calibrator` | `extrinsic.launch.py` | selected image+cloud | immutable extrinsic run |
+| `extrinsic_calibrator` | `extrinsic.launch.py` | selected image+cloud | immutable extrinsic run + debug PNG |
 | `projection_debugger` | `debug.launch.py` | ROS image+cloud sync | debug image topic |
-| `calib_home` | - | config/filesystem/subprocess | 상태와 다음 명령 |
-| `fov_simulator` | - | config | top-view simulator |
+| `calib_home` | - | config/filesystem/subprocess | rich 대화형 허브 (상태/실행/품질/디버그 이미지) |
 
 ## 2. 모듈 구조
 
 ```text
 the_calibrator/
-├── app/              PySide6 app state/theme/shell
 ├── calibration/
-│   ├── intrinsic.py  extended ChArUco calibration, outlier re-solve, coverage
-│   ├── stereo.py     fixed-intrinsic stereoCalibrate와 결과 직렬화
-│   ├── extrinsic.py  RANSAC PnP, LM refine, residual/quality
-│   └── projection.py distortion-aware 단일 투영 수학과 frame gate
+│   ├── intrinsic.py    extended ChArUco calibration, outlier re-solve, coverage
+│   ├── diagnostics.py  Kalibr식 통계(mean/median/p95, std 요약)와 debug PNG 렌더러
+│   ├── stereo.py       fixed-intrinsic stereoCalibrate와 결과 직렬화
+│   ├── extrinsic.py    RANSAC PnP, LM refine, residual/quality
+│   └── projection.py   distortion-aware 단일 투영 수학과 frame gate
 ├── charuco/          필수 board config, detector, capture gate/pose quality
 ├── extrinsic/
 │   ├── session.py        sample 원자성, frame/size/time gate, undo/remove
 │   ├── solver_service.py 품질 threshold와 in-memory prepare
 │   ├── capture_ros.py    selected camera+cloud approximate sync
-│   ├── capture_v4l2.py   latest/accumulated cloud adapter
 │   ├── image_picker.py   이미지 picker 모듈
 │   └── cli.py            현재 전체 interactive orchestration
 ├── focus/            metrics/normalizer/scorer + threaded latest-frame pipeline
@@ -43,9 +40,7 @@ the_calibrator/
 │   ├── yaml_io.py            atomic YAML I/O
 │   ├── artifacts.py          run publication, checksum, latest pointer
 │   └── status.py             calib_home 상태/추천 판정
-├── tools/            console-script entrypoints
-├── gui/              focus/FOV widgets와 tabs
-└── video/            OpenCV V4L2 capture와 negotiated 설정
+└── tools/            console-script entrypoints (calib_home_ui.py는 rich 렌더/입력 레이어)
 ```
 
 `tools/extrinsic_calibrator.py`는 호환 facade이고 실제 진입은 `extrinsic/cli.py`입니다. capture/session/solver는 분리됐지만 Open3D picker와 orchestration 상당 부분은 아직 `cli.py`에 남아 있습니다.
@@ -102,8 +97,8 @@ Stereo는 현재 이 저장 모델 밖에 있으며 `stereo_extrinsic_<timestamp
 ### 4.1 Focus
 
 ```text
-V4L2 device per camera
- → CameraCaptureWorker (계속 읽고 newest frame 1개만 보관)
+left/right ROS image topic
+ → camera별 newest decoded frame 1개만 보관
  → display consumer
  → LatestFrameAnalyzer (pending frame 교체, 오래된 분석 폐기)
  → crop/resize (기본 0.5)
@@ -113,12 +108,12 @@ V4L2 device per camera
  → display FPS와 analysis FPS 별도 표시
 ```
 
-GUI thread는 capture와 focus 계산을 직접 수행하지 않습니다. `roi_mode`는 `full_image`, `center`, 직전 detection을 따라가는 `charuco`를 지원합니다.
+ROS callback은 전용 executor thread에서 depth 1 QoS로 newest frame만 decode하고, 표시 thread는 focus 계산을 직접 수행하지 않습니다. `roi_mode`는 `full_image`, `center`, 직전 detection을 따라가는 `charuco`를 지원합니다.
 
 ### 4.2 Intrinsic
 
 ```text
-V4L2/ROS BGR frame
+selected ROS BGR frame
  → CharucoDetector
  → capture boundary gate
     (corner count/ID/collinearity/bounds/blur/novelty/fixed size)
@@ -164,7 +159,7 @@ accepted latest intrinsic
  → immutable run publish
 ```
 
-ROS capture는 선택 카메라와 cloud만 동기화합니다. V4L2 mode는 latest cloud에 카메라 시간을 결합하지 못하므로 stationary-only 정책이며 sample metadata의 두 timestamp가 cloud stamp로 기록됩니다.
+ROS capture는 선택 카메라와 cloud만 동기화하며, 실제 양쪽 header stamp와 delta를 sample metadata에 기록합니다.
 
 Cloud picker는 reflectivity 우선, 없으면 intensity로 컬러링합니다. ROI와 N-frame accumulation은 picker 진입 전에 적용됩니다.
 
@@ -189,7 +184,7 @@ stale intrinsic, legacy artifact, image scaling은 모두 명시적 override가 
 
 `storage.status`는 accepted pointer와 manifest를 읽어 환경, intrinsic, extrinsic, verification row를 만들고 첫 미충족 단계 하나를 추천합니다.
 
-- environment: Python module과 V4L2 device 존재/권한
+- environment: Python runtime module
 - intrinsic: accepted run, RMS, view count
 - extrinsic: accepted run, mean/p95, bound intrinsic freshness
 - verification: best-effort `ros2 topic list` 결과를 보여 주지만 완료 기록은 저장하지 않음
@@ -200,9 +195,8 @@ stale intrinsic, legacy artifact, image scaling은 모두 명시적 override가 
 
 | 파일 | 책임 |
 |---|---|
-| `sensors.yaml` | V4L2, topic, optical/expected cloud frame, QoS, sync, storage root |
+| `sensors.yaml` | topic, optical/expected cloud frame, QoS, sync, storage root |
 | `calibration.yaml` | board, focus, intrinsic gate/quality/coverage, extrinsic RANSAC/quality, projection |
-| `vehicle_view.yaml` | 차량/카메라 배치와 FOV simulator 값 |
 
 ChArUco 필수 키는 누락 시 실패합니다. 기본값으로 다른 보드를 조용히 만드는 경로는 없습니다. runtime override가 필요한 값은 launch에서 빈 문자열일 때 전달하지 않고 config 값을 유지합니다.
 
@@ -222,7 +216,7 @@ ChArUco 필수 키는 누락 시 실패합니다. 기본값으로 다른 보드�
 남은 위험:
 
 - 새 경로의 실차 전체 실행과 정식 TF 승격은 아직 검증되지 않았습니다.
-- V4L2 extrinsic은 실제 camera/cloud timestamp 비교가 아닙니다.
+- ROS camera driver를 먼저 실행해야 하며 focus 처리율은 실제 source topic에서 아직 측정하지 않았습니다.
 - stereo는 immutable publication, quality/latest gate, 대시보드 신선도 체인이 없습니다.
 - focus 목표 FPS는 실제 장치에서 측정하지 않았습니다.
 - `extrinsic/cli.py`가 여전히 picker/UI orchestration을 크게 소유합니다.

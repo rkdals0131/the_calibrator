@@ -83,13 +83,13 @@ class FocusAnalysisResult:
 
 @dataclass(frozen=True)
 class CapturedFrame:
-    """Latest frame published by one camera capture thread."""
+    """Latest frame received from one image source."""
 
     sequence: int
     image: np.ndarray
     captured_at: float
     capture_fps: float
-    negotiated: Any
+    source: Any
 
 
 class RateMeter:
@@ -313,84 +313,6 @@ def _map_detection_to_source(
         ),
         charuco_ids=detection.charuco_ids,
     )
-
-
-class CameraCaptureWorker:
-    """Continuously capture one camera and retain only its newest frame."""
-
-    def __init__(self, camera_factory: Callable[[], Any]) -> None:
-        """Create a stopped capture worker."""
-        self._camera_factory = camera_factory
-        self._stop = threading.Event()
-        self._finished = threading.Event()
-        self._lock = threading.Lock()
-        self._thread: threading.Thread | None = None
-        self._latest: CapturedFrame | None = None
-        self._error: str | None = None
-
-    def start(self) -> None:
-        """Start capture on a dedicated daemon thread."""
-        if self._thread is not None:
-            return
-        self._thread = threading.Thread(target=self._run, daemon=True)
-        self._thread.start()
-
-    def latest(self, after_sequence: int = -1) -> CapturedFrame | None:
-        """Return the newest frame when it is newer than the consumer's copy."""
-        with self._lock:
-            if self._latest is None or self._latest.sequence <= after_sequence:
-                return None
-            return self._latest
-
-    @property
-    def error(self) -> str | None:
-        """Return the most recent capture error."""
-        with self._lock:
-            return self._error
-
-    @property
-    def finished(self) -> bool:
-        """Return whether the capture loop has exited."""
-        return self._finished.is_set()
-
-    def stop(self, timeout: float = 2.0) -> None:
-        """Request capture shutdown and wait briefly for the read loop."""
-        self._stop.set()
-        if self._thread is not None:
-            self._thread.join(timeout=timeout)
-
-    def _run(self) -> None:
-        camera = None
-        sequence = 0
-        rate = RateMeter()
-        try:
-            camera = self._camera_factory()
-            while not self._stop.is_set():
-                image = camera.read()
-                now = time.monotonic()
-                if image is None:
-                    with self._lock:
-                        self._error = 'read failed'
-                    self._stop.wait(0.01)
-                    continue
-                sequence += 1
-                captured = CapturedFrame(
-                    sequence=sequence,
-                    image=image,
-                    captured_at=now,
-                    capture_fps=rate.tick(now),
-                    negotiated=camera.negotiated,
-                )
-                with self._lock:
-                    self._latest = captured
-                    self._error = None
-        except Exception as exc:  # camera adapter is an external runtime boundary
-            with self._lock:
-                self._error = str(exc)
-        finally:
-            if camera is not None:
-                camera.release()
-            self._finished.set()
 
 
 class LatestFrameAnalyzer:

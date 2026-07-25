@@ -3,7 +3,11 @@
 import numpy as np
 import pytest
 
-from the_calibrator.config.loader import _package_root_dir, load_config_set
+from the_calibrator.config.loader import (
+    _package_root_dir,
+    configured_image_topic,
+    load_config_set,
+)
 from the_calibrator.storage.yaml_io import read_yaml, write_yaml
 
 
@@ -19,30 +23,44 @@ def test_explicit_storage_root_must_be_absolute(tmp_path):
     """Relative output roots cannot accidentally resolve inside installed code."""
     sensors = tmp_path / 'sensors.yaml'
     calibration = tmp_path / 'calibration.yaml'
-    vehicle_view = tmp_path / 'vehicle_view.yaml'
     write_yaml(sensors, {'storage': {'root_dir': 'calib_data'}})
     write_yaml(calibration, {})
-    write_yaml(vehicle_view, {})
 
     with pytest.raises(ValueError, match='must be absolute'):
-        load_config_set(sensors, calibration, vehicle_view)
+        load_config_set(sensors, calibration)
 
 
 def test_calib_dir_override_is_used_outside_package(tmp_path):
     """The explicit calibration directory is the output trust boundary."""
     sensors = tmp_path / 'sensors.yaml'
     calibration = tmp_path / 'calibration.yaml'
-    vehicle_view = tmp_path / 'vehicle_view.yaml'
     write_yaml(sensors, {'storage': {'root_dir': None}})
     write_yaml(calibration, {})
-    write_yaml(vehicle_view, {})
     output = tmp_path / 'artifacts'
-    configs = load_config_set(
-        sensors, calibration, vehicle_view, calib_dir=output
-    )
+    configs = load_config_set(sensors, calibration, calib_dir=output)
     assert configs.sensors['storage']['root_dir'] == str(output)
     assert configs.sensors['storage']['legacy_root_dir'] == str(
         _package_root_dir() / 'calib_data'
+    )
+
+
+def test_config_load_rejects_unknown_image_transport(tmp_path):
+    """External image transport is validated once before tool construction."""
+    sensors = tmp_path / 'sensors.yaml'
+    calibration = tmp_path / 'calibration.yaml'
+    write_yaml(sensors, {'images': {'image_transport': 'gstreamer'}})
+    write_yaml(calibration, {})
+
+    with pytest.raises(ValueError, match='must be raw or compressed'):
+        load_config_set(sensors, calibration)
+
+
+def test_compressed_topic_fallback_keeps_message_type_and_name_aligned():
+    """A missing compressed override uses the canonical compressed suffix."""
+    sensors = {'images': {'image_transport': 'compressed', 'left': {}}}
+    assert configured_image_topic(sensors, 'left') == (
+        'compressed',
+        '/perception/camera/left/source/image_raw/compressed',
     )
 
 

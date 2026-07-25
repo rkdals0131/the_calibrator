@@ -1,4 +1,4 @@
-"""Load and validate the three YAML config files used by the GUI."""
+"""Load and validate the YAML config files used by the calibration tools."""
 
 from __future__ import annotations
 
@@ -15,11 +15,10 @@ PACKAGE_NAME = 'the_calibrator'
 
 @dataclass(frozen=True)
 class ConfigSet:
-    """Container for the three user-editable config files."""
+    """Container for the user-editable config files."""
 
     sensors: dict[str, Any]
     calibration: dict[str, Any]
-    vehicle_view: dict[str, Any]
     package_share: Path
     package_root: Path
 
@@ -75,13 +74,39 @@ def _resolve_storage_root(
     return sensors
 
 
+def _canonicalize_image_transport(sensors: dict[str, Any]) -> None:
+    """Validate and normalize the external image transport setting once."""
+    images = sensors.setdefault('images', {})
+    if not isinstance(images, dict):
+        raise ValueError("Config key 'images' must be a mapping")
+    transport = str(images.get('image_transport', 'raw')).lower()
+    if transport not in {'raw', 'compressed'}:
+        raise ValueError('images.image_transport must be raw or compressed')
+    images['image_transport'] = transport
+
+
+def configured_image_topic(
+    sensors: dict[str, Any],
+    camera: str,
+) -> tuple[str, str]:
+    """Return the canonical transport and configured topic for one camera."""
+    images = sensors.get('images', {})
+    transport = str(images.get('image_transport', 'raw'))
+    topic_key = 'compressed_topic' if transport == 'compressed' else 'raw_topic'
+    base_topic = f'/perception/camera/{camera}/source/image_raw'
+    default_topic = (
+        f'{base_topic}/compressed' if transport == 'compressed' else base_topic
+    )
+    camera_config = images.get(camera, {})
+    return transport, str(camera_config.get(topic_key, default_topic))
+
+
 def load_config_set(
     sensors_path: str | Path | None = None,
     calibration_path: str | Path | None = None,
-    vehicle_view_path: str | Path | None = None,
     calib_dir: str | Path | None = None,
 ) -> ConfigSet:
-    """Load the sensors, calibration, and vehicle-view config files."""
+    """Load the sensors and calibration config files."""
     share = _package_share_dir()
     package_root = _package_root_dir()
     config_dir = share / 'config'
@@ -89,16 +114,12 @@ def load_config_set(
     calibration_file = (
         Path(calibration_path) if calibration_path else config_dir / 'calibration.yaml'
     )
-    vehicle_view_file = (
-        Path(vehicle_view_path) if vehicle_view_path else config_dir / 'vehicle_view.yaml'
-    )
-    sensors = _resolve_storage_root(
-        _load_yaml(sensors_file), package_root, calib_dir=calib_dir
-    )
+    sensors = _load_yaml(sensors_file)
+    _canonicalize_image_transport(sensors)
+    sensors = _resolve_storage_root(sensors, package_root, calib_dir=calib_dir)
     return ConfigSet(
         sensors=sensors,
         calibration=_load_yaml(calibration_file),
-        vehicle_view=_load_yaml(vehicle_view_file),
         package_share=share,
         package_root=package_root,
     )

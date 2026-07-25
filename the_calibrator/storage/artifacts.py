@@ -46,6 +46,24 @@ def _fsync_directory(path: Path) -> None:
         os.close(directory_fd)
 
 
+def _write_extra_artifacts(
+    directory: Path,
+    extra_artifacts: dict[str, bytes] | None,
+) -> dict[str, str]:
+    """Durably write run-relative binary artifacts and return checksums."""
+    checksums: dict[str, str] = {}
+    for relative_name, payload in (extra_artifacts or {}).items():
+        artifact_path = directory / relative_name
+        artifact_path.parent.mkdir(parents=True, exist_ok=True)
+        with artifact_path.open('wb') as handle:
+            handle.write(payload)
+            handle.flush()
+            os.fsync(handle.fileno())
+        _fsync_directory(artifact_path.parent)
+        checksums[relative_name] = sha256_file(artifact_path)
+    return checksums
+
+
 def publish_extrinsic_run(
     root: str | Path,
     *,
@@ -56,6 +74,7 @@ def publish_extrinsic_run(
     status: str,
     sample_metadata: list[dict[str, Any]] | None = None,
     run_id: str | None = None,
+    extra_artifacts: dict[str, bytes] | None = None,
 ) -> CalibrationRun:
     """Publish a complete immutable run and optionally advance accepted latest."""
     if status not in {'candidate', 'rejected', 'accepted'}:
@@ -81,6 +100,9 @@ def publish_extrinsic_run(
         extrinsic_path = write_yaml(
             temp_directory / 'extrinsic.yaml', extrinsic_data
         )
+        debug_checksums = _write_extra_artifacts(
+            temp_directory, extra_artifacts
+        )
         manifest = {
             'run_id': run_id,
             'kind': 'extrinsic',
@@ -98,6 +120,7 @@ def publish_extrinsic_run(
             'extrinsic_sha256': sha256_file(extrinsic_path),
             'quality': extrinsic_data['quality'],
             'samples': sample_metadata or [],
+            'debug_artifacts': debug_checksums,
         }
         manifest_path = write_yaml(temp_directory / 'manifest.yaml', manifest)
         _fsync_directory(temp_directory)
@@ -144,16 +167,9 @@ def publish_intrinsic_run(
     temp_directory = Path(tempfile.mkdtemp(prefix=f'.{run_id}.', dir=runs_root))
     try:
         intrinsic_path = write_yaml(temp_directory / 'intrinsic.yaml', intrinsic_data)
-        extra_checksums = {}
-        for relative_name, payload in (extra_artifacts or {}).items():
-            artifact_path = temp_directory / relative_name
-            artifact_path.parent.mkdir(parents=True, exist_ok=True)
-            with artifact_path.open('wb') as handle:
-                handle.write(payload)
-                handle.flush()
-                os.fsync(handle.fileno())
-            _fsync_directory(artifact_path.parent)
-            extra_checksums[relative_name] = sha256_file(artifact_path)
+        extra_checksums = _write_extra_artifacts(
+            temp_directory, extra_artifacts
+        )
         manifest = {
             'run_id': run_id,
             'kind': 'intrinsic',

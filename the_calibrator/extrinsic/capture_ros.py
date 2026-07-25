@@ -10,6 +10,7 @@ import rclpy
 from rclpy.node import Node
 from sensor_msgs.msg import CompressedImage, Image, PointCloud2
 
+from the_calibrator.config.loader import configured_image_topic
 from the_calibrator.pointcloud.pointcloud2_decode import decode_pointcloud2
 from the_calibrator.ros.image_subscriber import (
     decode_compressed_image,
@@ -43,14 +44,11 @@ class ExtrinsicCaptureNode(Node):
         self.camera = camera
         self.latest_image = None
         images = sensors_config.get('images', {})
-        transport = str(images.get('image_transport', 'raw')).lower()
-        msg_type = CompressedImage if transport == 'compressed' else Image
-        topic_key = 'compressed_topic' if transport == 'compressed' else 'raw_topic'
-        selected_cfg = images.get(camera, {})
-        selected_topic = selected_cfg.get(
-            topic_key,
-            f'/perception/camera/{camera}/source/image_raw',
+        transport, selected_topic = configured_image_topic(
+            sensors_config, camera
         )
+        msg_type = CompressedImage if transport == 'compressed' else Image
+        selected_cfg = images.get(camera, {})
         self.create_subscription(
             msg_type,
             selected_topic,
@@ -77,13 +75,11 @@ class OneShotSyncNode(Node):
         self.latest_sync: RawSyncSample | None = None
         images = sensors_config.get('images', {})
         lidar = sensors_config.get('lidar', {})
-        transport = str(images.get('image_transport', 'raw')).lower()
-        msg_type = CompressedImage if transport == 'compressed' else Image
-        topic_key = 'compressed_topic' if transport == 'compressed' else 'raw_topic'
-        image_cfg = images.get(camera, {})
-        image_topic = image_cfg.get(
-            topic_key, f'/perception/camera/{camera}/source/image_raw'
+        transport, image_topic = configured_image_topic(
+            sensors_config, camera
         )
+        msg_type = CompressedImage if transport == 'compressed' else Image
+        image_cfg = images.get(camera, {})
         lidar_topic = lidar.get('points_topic', '/ouster/points')
         self.image_sub = message_filters.Subscriber(
             self,

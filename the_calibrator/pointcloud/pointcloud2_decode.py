@@ -57,7 +57,8 @@ def _numpy_dtype_from_fields(msg: Any) -> np.dtype:
 def decode_pointcloud2(msg: Any,
                        field_names: tuple[str, ...] | None = None,
                        remove_nans: bool = True) -> DecodedCloud:
-    """Decode x/y/z and requested fields from a PointCloud2 message.
+    """
+    Decode x/y/z and requested fields from a PointCloud2 message.
 
     ``points_xyz`` is always populated from the required x/y/z fields.  The
     optional ``field_names`` argument controls only the arrays exposed in the

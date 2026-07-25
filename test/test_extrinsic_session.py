@@ -59,33 +59,7 @@ def test_capture_boundary_rejects_contract_mismatch(field, value, message):
     assert session.correspondences == []
 
 
-def test_v4l2_mode_records_missing_image_header_as_null():
-    """V4L2 samples record no fabricated frame_id, stamp, or sync delta."""
-    session = ExtrinsicSession(
-        camera='left',
-        intrinsic_image_size=(1600, 1200),
-        source_frame='os_lidar',
-        target_frame='left_cam_optical_frame',
-        max_sync_delta_sec=0.05,
-        capture_mode='v4l2_stationary',
-    )
-    session.append_sample(
-        image_points=[(1.0, 2.0)],
-        cloud_points=[(1.0, 2.0, 3.0)],
-        image_size=(1600, 1200),
-        image_frame=None,
-        cloud_frame='os_lidar',
-        image_stamp_sec=None,
-        cloud_stamp_sec=10.0,
-    )
-    sample = session.samples[0].as_dict()
-    assert sample['image_frame'] is None
-    assert sample['image_stamp_sec'] is None
-    assert sample['stamp_delta_sec'] is None
-    assert sample['cloud_stamp_sec'] == 10.0
-
-
-def test_ros_mode_still_requires_image_header():
+def test_session_requires_synchronized_image_header():
     """Synchronized captures may not omit the image frame_id or stamp."""
     session = _session()
     with pytest.raises(ValueError, match='must report an image frame_id'):

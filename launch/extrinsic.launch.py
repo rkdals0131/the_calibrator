@@ -20,7 +20,6 @@ def _append_optional(context, arguments: list[str], launch_name: str,
 def _extrinsic_node(context):
     arguments = [
         '--camera', _launch_value(context, 'camera'),
-        '--source', _launch_value(context, 'source'),
         '--timeout-sec', _launch_value(context, 'timeout_sec'),
     ]
     _append_optional(context, arguments, 'sensors_config', '--sensors-config')
@@ -33,15 +32,6 @@ def _extrinsic_node(context):
                      '--min-correspondences')
     _append_optional(context, arguments, 'resume_correspondences',
                      '--resume-correspondences')
-    _append_optional(context, arguments, 'device', '--device')
-    _append_optional(context, arguments, 'width', '--width')
-    _append_optional(context, arguments, 'height', '--height')
-    _append_optional(context, arguments, 'fps', '--fps')
-    _append_optional(context, arguments, 'fourcc', '--fourcc')
-    _append_optional(context, arguments, 'exposure', '--exposure')
-    _append_optional(context, arguments, 'gain', '--gain')
-    _append_optional(context, arguments, 'cloud_accumulation_frames',
-                     '--cloud-accumulation-frames')
     for axis in ('x', 'y', 'z'):
         _append_optional(context, arguments, f'roi_{axis}_min', f'--roi-{axis}-min')
         _append_optional(context, arguments, f'roi_{axis}_max', f'--roi-{axis}-max')
@@ -59,7 +49,6 @@ def generate_launch_description():
     """Create the ROS 2 launch description."""
     return LaunchDescription([
         DeclareLaunchArgument('camera', default_value='right'),  # left | right
-        DeclareLaunchArgument('source', default_value='ros'),  # ros | v4l2
         DeclareLaunchArgument('sensors_config', default_value=''),
         DeclareLaunchArgument('calibration_config', default_value=''),
         DeclareLaunchArgument('calib_dir', default_value=''),
@@ -68,14 +57,6 @@ def generate_launch_description():
         DeclareLaunchArgument('min_correspondences', default_value=''),
         DeclareLaunchArgument('resume_correspondences', default_value=''),
         DeclareLaunchArgument('timeout_sec', default_value='30.0'),
-        DeclareLaunchArgument('device', default_value=''),
-        DeclareLaunchArgument('width', default_value=''),
-        DeclareLaunchArgument('height', default_value=''),
-        DeclareLaunchArgument('fps', default_value=''),
-        DeclareLaunchArgument('fourcc', default_value=''),
-        DeclareLaunchArgument('exposure', default_value=''),
-        DeclareLaunchArgument('gain', default_value=''),
-        DeclareLaunchArgument('cloud_accumulation_frames', default_value='1'),
         DeclareLaunchArgument('roi_x_min', default_value=''),
         DeclareLaunchArgument('roi_x_max', default_value=''),
         DeclareLaunchArgument('roi_y_min', default_value=''),

@@ -14,12 +14,11 @@ class SampleMetadata:
     sample_id: int
     correspondence_ids: tuple[int, ...]
     image_size: tuple[int, int]
-    image_frame: str | None
+    image_frame: str
     cloud_frame: str
-    image_stamp_sec: float | None
+    image_stamp_sec: float
     cloud_stamp_sec: float
-    stamp_delta_sec: float | None
-    capture_mode: str
+    stamp_delta_sec: float
 
     def as_dict(self) -> dict[str, object]:
         """Return YAML-safe sample metadata."""
@@ -32,20 +31,18 @@ class SampleMetadata:
             'image_stamp_sec': self.image_stamp_sec,
             'cloud_stamp_sec': self.cloud_stamp_sec,
             'stamp_delta_sec': self.stamp_delta_sec,
-            'capture_mode': self.capture_mode,
         }
 
 
 @dataclass
 class ExtrinsicSession:
-    """Canonical capture state shared by ROS and V4L2 entrypoints."""
+    """Canonical state for synchronized ROS image and LiDAR captures."""
 
     camera: str
     intrinsic_image_size: tuple[int, int]
     source_frame: str
     target_frame: str
     max_sync_delta_sec: float
-    capture_mode: str = 'ros_synchronized'
     correspondences: list[Correspondence] = field(default_factory=list)
     samples: list[SampleMetadata] = field(default_factory=list)
 
@@ -55,9 +52,9 @@ class ExtrinsicSession:
         image_points: list[tuple[float, float]],
         cloud_points: list[tuple[float, float, float]],
         image_size: tuple[int, int],
-        image_frame: str | None,
+        image_frame: str,
         cloud_frame: str,
-        image_stamp_sec: float | None,
+        image_stamp_sec: float,
         cloud_stamp_sec: float,
     ) -> list[Correspondence]:
         """Validate one captured pair and append it atomically to the session."""
@@ -74,23 +71,16 @@ class ExtrinsicSession:
                 f'{self.intrinsic_image_size[1]} vs captured '
                 f'{image_size[0]}x{image_size[1]}; solve aborted'
             )
-        # V4L2 direct capture has no ROS header: it reports no image frame_id
-        # and no image stamp, and both are recorded as null instead of being
-        # substituted with values that would satisfy the checks below.
         if image_frame is None:
-            if self.capture_mode != 'v4l2_stationary':
-                raise ValueError(
-                    'Synchronized captures must report an image frame_id'
-                )
-        else:
-            image_frame = str(image_frame).strip()
-            if not image_frame:
-                raise ValueError('Captured image frame_id is empty')
-            if image_frame != self.target_frame:
-                raise ValueError(
-                    f'Image frame {image_frame!r} does not match target frame '
-                    f'{self.target_frame!r}'
-                )
+            raise ValueError('Synchronized captures must report an image frame_id')
+        image_frame = str(image_frame).strip()
+        if not image_frame:
+            raise ValueError('Captured image frame_id is empty')
+        if image_frame != self.target_frame:
+            raise ValueError(
+                f'Image frame {image_frame!r} does not match target frame '
+                f'{self.target_frame!r}'
+            )
         cloud_frame = str(cloud_frame).strip()
         if not cloud_frame:
             raise ValueError('Captured point cloud frame_id is empty')
@@ -100,18 +90,13 @@ class ExtrinsicSession:
                 f'{self.source_frame!r}'
             )
         if image_stamp_sec is None:
-            if self.capture_mode != 'v4l2_stationary':
-                raise ValueError(
-                    'Synchronized captures must report an image timestamp'
-                )
-            delta = None
-        else:
-            delta = abs(float(image_stamp_sec) - float(cloud_stamp_sec))
-            if delta > float(self.max_sync_delta_sec):
-                raise ValueError(
-                    f'Image/cloud timestamp delta {delta:.3f}s exceeds '
-                    f'{self.max_sync_delta_sec:.3f}s; sample discarded'
-                )
+            raise ValueError('Synchronized captures must report an image timestamp')
+        delta = abs(float(image_stamp_sec) - float(cloud_stamp_sec))
+        if delta > float(self.max_sync_delta_sec):
+            raise ValueError(
+                f'Image/cloud timestamp delta {delta:.3f}s exceeds '
+                f'{self.max_sync_delta_sec:.3f}s; sample discarded'
+            )
         start_id = max((item.id for item in self.correspondences), default=0) + 1
         new_items = [
             Correspondence(
@@ -132,12 +117,9 @@ class ExtrinsicSession:
                 image_size=tuple(image_size),
                 image_frame=image_frame,
                 cloud_frame=cloud_frame,
-                image_stamp_sec=(
-                    None if image_stamp_sec is None else float(image_stamp_sec)
-                ),
+                image_stamp_sec=float(image_stamp_sec),
                 cloud_stamp_sec=float(cloud_stamp_sec),
                 stamp_delta_sec=delta,
-                capture_mode=self.capture_mode,
             )
         )
         return new_items

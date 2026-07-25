@@ -51,10 +51,6 @@ from the_calibrator.extrinsic.capture_ros import (  # noqa: E402
     ExtrinsicCaptureNode,
     wait_for_synced_sample as _wait_for_synced_sample,
 )
-from the_calibrator.extrinsic.capture_v4l2 import (  # noqa: E402
-    LatestCloudNode,
-    v4l2_overrides as _v4l2_overrides,
-)
 from the_calibrator.extrinsic.cloud_picker import (  # noqa: E402
     pick_cloud_points as _pick_cloud_points,
     picker_cloud as _picker_cloud,
@@ -73,17 +69,12 @@ from the_calibrator.storage.calibration_paths import (  # noqa: E402
     latest_calibration_path,
 )
 from the_calibrator.storage.yaml_io import read_yaml, write_yaml  # noqa: E402
-from the_calibrator.video.v4l2_capture import (  # noqa: E402
-    OpenCvV4L2Camera,
-    settings_from_config,
-)
 
 
 def _parse_args(argv: list[str]) -> argparse.Namespace:
     """Parse command-line arguments."""
     parser = argparse.ArgumentParser()
     parser.add_argument('--camera', choices=['left', 'right'], default='left')
-    parser.add_argument('--source', choices=['ros', 'v4l2'], default='ros')
     parser.add_argument('--sensors-config', default=None)
     parser.add_argument('--calibration-config', default=None)
     parser.add_argument('--intrinsic', default=None)
@@ -91,15 +82,7 @@ def _parse_args(argv: list[str]) -> argparse.Namespace:
     parser.add_argument('--calib-dir', default=None)
     parser.add_argument('--min-correspondences', type=int, default=None)
     parser.add_argument('--timeout-sec', type=float, default=30.0)
-    parser.add_argument('--device', default=None)
-    parser.add_argument('--width', type=int, default=None)
-    parser.add_argument('--height', type=int, default=None)
-    parser.add_argument('--fps', type=float, default=None)
-    parser.add_argument('--fourcc', default=None)
-    parser.add_argument('--exposure', type=int, default=None)
-    parser.add_argument('--gain', type=int, default=None)
     parser.add_argument('--resume-correspondences', default=None)
-    parser.add_argument('--cloud-accumulation-frames', type=int, default=1)
     parser.add_argument('--roi-x-min', type=float, default=None)
     parser.add_argument('--roi-x-max', type=float, default=None)
     parser.add_argument('--roi-y-min', type=float, default=None)
@@ -402,11 +385,6 @@ def _new_session(
         max_sync_delta_sec=float(
             sensors_config.get('sync', {}).get('slop_sec', 0.05)
         ),
-        capture_mode=(
-            'v4l2_stationary'
-            if args.source == 'v4l2'
-            else 'ros_synchronized'
-        ),
     )
     if args.resume_correspondences:
         session.correspondences.extend(
@@ -417,8 +395,6 @@ def _new_session(
 
 class _RosCaptureSource:
     """Live preview and synchronized capture from ROS topics."""
-
-    extra_banner = None
 
     def __init__(self, args: argparse.Namespace, sensors_config: dict) -> None:
         self._args = args
@@ -460,66 +436,13 @@ class _RosCaptureSource:
         self.node.destroy_node()
 
 
-class _V4l2CaptureSource:
-    """Direct V4L2 preview paired with the latest ROS LiDAR cloud."""
-
-    extra_banner = 'V4L2 + latest cloud: STATIONARY SCENE ONLY'
-
-    def __init__(self, args: argparse.Namespace, sensors_config: dict) -> None:
-        settings = settings_from_config(
-            sensors_config, args.camera, _v4l2_overrides(args)
-        )
-        self.camera = OpenCvV4L2Camera(settings)
-        negotiated = self.camera.negotiated
-        print(
-            f'Opened {negotiated.device}: {negotiated.width}x{negotiated.height} '
-            f'@ {negotiated.fps:.1f} {negotiated.fourcc}',
-            flush=True,
-        )
-        self.node = LatestCloudNode(sensors_config, args.cloud_accumulation_frames)
-        self._last_cloud_stamp = None
-        self._frame = None
-        self.read_failed = False
-
-    def poll_preview(self):
-        """Return (frame, None) or None; a None stamp forces a redraw."""
-        rclpy.spin_once(self.node, timeout_sec=0.001)
-        frame = self.camera.read()
-        if frame is None:
-            self.node.get_logger().error('Camera read failed')
-            self.read_failed = True
-            return None
-        self.read_failed = False
-        self._frame = frame
-        return frame, None
-
-    def capture(self):
-        """Pair the displayed frame with the latest cloud; no image header exists."""
-        log = self.node.get_logger()
-        if self._frame is None:
-            log.error('No camera frame available yet')
-            return None
-        cloud = self.node.decoded_cloud()
-        if cloud is None:
-            log.error('No LiDAR cloud received yet')
-            return None
-        if cloud.stamp_sec == self._last_cloud_stamp:
-            log.warn('Using a duplicate LiDAR cloud stamp')
-        self._last_cloud_stamp = cloud.stamp_sec
-        return self._frame.copy(), None, None, cloud
-
-    def close(self) -> None:
-        self.camera.release()
-        self.node.destroy_node()
-
-
 def _run_capture_loop(
     args: argparse.Namespace,
     sensors_config: dict,
     calibration_config: dict,
     source,
 ) -> int:
-    """Run capture, correspondence picking, and solving for one frame source."""
+    """Run synchronized ROS capture, correspondence picking, and solving."""
     session = _new_session(args, sensors_config)
     log = source.node.get_logger()
     window = f'the_calibrator {args.camera} extrinsic'
@@ -540,17 +463,11 @@ def _run_capture_loop(
                 cached_display = _overlay(
                     frame, args.camera, len(session.correspondences)
                 )
-                if source.extra_banner:
-                    cv2.putText(
-                        cached_display, source.extra_banner, (12, 100),
-                        cv2.FONT_HERSHEY_SIMPLEX, 0.6, (0, 165, 255), 2,
-                        cv2.LINE_AA,
-                    )
                 cached_redraw_key = redraw_key
             cv2.imshow(window, cached_display)
         key = cv2.waitKey(1) & 0xFF
         if key in (27, ord('q')):
-            return 1 if getattr(source, 'read_failed', False) else 0
+            return 0
         if key == ord('s'):
             try:
                 if latest_capture_image is None:
@@ -625,10 +542,7 @@ def main(argv: list[str] | None = None) -> int:
     rclpy.init(args=None)
     source = None
     try:
-        source_class = (
-            _V4l2CaptureSource if args.source == 'v4l2' else _RosCaptureSource
-        )
-        source = source_class(args, configs.sensors)
+        source = _RosCaptureSource(args, configs.sensors)
         return _run_capture_loop(
             args, configs.sensors, configs.calibration, source
         )

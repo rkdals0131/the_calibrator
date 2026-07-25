@@ -22,7 +22,7 @@ from the_calibrator.calibration.stereo import (
 )
 from the_calibrator.charuco.board import config_from_mapping, create_board
 from the_calibrator.charuco.detector import CharucoDetector
-from the_calibrator.config.loader import load_config_set
+from the_calibrator.config.loader import configured_image_topic, load_config_set
 from the_calibrator.ros.image_subscriber import (
     decode_compressed_image,
     decode_raw_image,
@@ -77,18 +77,16 @@ class StereoCaptureNode(Node):
         """Subscribe with the configured transport, QoS, queue, and slop."""
         super().__init__('the_calibrator_stereo_capture')
         images = sensors_config.get('images', {})
-        transport = str(images.get('image_transport', 'raw')).lower()
+        transport, self.left_topic = configured_image_topic(
+            sensors_config, 'left'
+        )
+        _right_transport, self.right_topic = configured_image_topic(
+            sensors_config, 'right'
+        )
         self._compressed = transport == 'compressed'
         message_type = CompressedImage if self._compressed else Image
-        topic_key = 'compressed_topic' if self._compressed else 'raw_topic'
         left_config = images.get('left', {})
         right_config = images.get('right', {})
-        self.left_topic = left_config.get(
-            topic_key, '/perception/camera/left/source/image_raw'
-        )
-        self.right_topic = right_config.get(
-            topic_key, '/perception/camera/right/source/image_raw'
-        )
         self.latest_sample: StereoSyncSample | None = None
         self.left_sub = message_filters.Subscriber(
             self,

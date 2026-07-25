@@ -34,3 +34,6 @@ outputs/
 
 .DS_Store
 Thumbs.db
+
+.omx
+.claude
