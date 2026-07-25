@@ -43,6 +43,8 @@ def _debug_node(context):
             _append_optional(context, arguments, 'extrinsic', '--extrinsic')
             _append_optional(context, arguments, 'output_topic', '--output-topic')
         _append_optional(context, arguments, 'min_depth_m', '--min-depth-m')
+        _append_optional(context, arguments, 'color_max_depth_m',
+                         '--color-max-depth-m')
         _append_optional(context, arguments, 'queue_size', '--queue-size')
         _append_optional(context, arguments, 'slop_sec', '--slop-sec')
         _append_flag(context, arguments, 'allow_legacy_artifacts',
@@ -78,6 +80,7 @@ def generate_launch_description():
         DeclareLaunchArgument('extrinsic', default_value=''),
         DeclareLaunchArgument('output_topic', default_value=''),
         DeclareLaunchArgument('min_depth_m', default_value=''),
+        DeclareLaunchArgument('color_max_depth_m', default_value=''),
         DeclareLaunchArgument('max_points', default_value='30000'),
         DeclareLaunchArgument('publish_hz', default_value='3.0'),
         DeclareLaunchArgument('point_radius', default_value='2'),

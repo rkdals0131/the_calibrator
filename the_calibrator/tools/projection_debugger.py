@@ -21,7 +21,7 @@ from the_calibrator.calibration.projection import (
     require_projection_frames,
     Transform,
 )
-from the_calibrator.config.loader import load_config_set
+from the_calibrator.config.loader import configured_image_topic, load_config_set
 from the_calibrator.pointcloud.pointcloud2_decode import decode_pointcloud2
 from the_calibrator.ros.image_subscriber import (
     decode_compressed_image,
@@ -43,6 +43,9 @@ from the_calibrator.storage.calibration_paths import (
 from the_calibrator.storage.yaml_io import read_yaml
 
 
+DEFAULT_COLOR_MAX_DEPTH_M = 30.0
+
+
 def _parse_args(argv: list[str]) -> argparse.Namespace:
     """Parse projection debug command-line arguments."""
     parser = argparse.ArgumentParser()
@@ -57,6 +60,7 @@ def _parse_args(argv: list[str]) -> argparse.Namespace:
     parser.add_argument('--allow-image-scaling', action='store_true')
     parser.add_argument('--output-topic', default=None)
     parser.add_argument('--min-depth-m', type=float, default=None)
+    parser.add_argument('--color-max-depth-m', type=float, default=None)
     parser.add_argument('--max-points', type=int, default=30000)
     parser.add_argument('--publish-hz', type=float, default=3.0)
     parser.add_argument('--point-radius', type=int, default=2)
@@ -149,7 +153,13 @@ def _project_debug_points(
     transform: Transform,
     min_depth_m: float,
 ) -> tuple[np.ndarray, np.ndarray]:
-    """Project LiDAR points onto a raw camera image using distortion."""
+    """
+    Project LiDAR points onto a raw camera image using distortion.
+
+    Results are ordered far to near so that a painter drawing them in sequence
+    leaves the nearest point on top. Without this a point behind an object can
+    overwrite the point in front of it and hide real misalignment.
+    """
     points_cam = transform.transform_points(points_xyz)
     depth = points_cam[:, 2]
     depth_mask = depth > float(min_depth_m)
@@ -163,7 +173,32 @@ def _project_debug_points(
         & (uv[:, 1] >= 0)
         & (uv[:, 1] < camera.height)
     )
-    return uv[inside], safe[inside, 2]
+    visible_uv = uv[inside]
+    visible_depth = safe[inside, 2]
+    far_to_near = np.argsort(-visible_depth, kind='stable')
+    return visible_uv[far_to_near], visible_depth[far_to_near]
+
+
+def _depth_colors(
+    depth: np.ndarray,
+    min_depth_m: float,
+    max_depth_m: float,
+) -> np.ndarray:
+    """
+    Map depths to TURBO colors over a fixed range.
+
+    A fixed range keeps one color meaning one distance across frames. Per-frame
+    min/max normalization would rescale the palette whenever the scene changes,
+    which makes overlays impossible to compare while judging alignment.
+    """
+    span = max(float(max_depth_m) - float(min_depth_m), 1e-6)
+    normalized = np.clip(
+        (np.asarray(depth, dtype=np.float64) - float(min_depth_m)) / span,
+        0.0,
+        1.0,
+    )
+    keys = np.rint(normalized * 255.0).astype(np.uint8).reshape(-1, 1)
+    return cv2.applyColorMap(keys, cv2.COLORMAP_TURBO)
 
 
 def _draw_projected_pixels(
@@ -199,14 +234,14 @@ def _draw_debug_overlay(
     transform: Transform,
     min_depth_m: float,
     point_radius_px: int = 2,
+    color_max_depth_m: float = DEFAULT_COLOR_MAX_DEPTH_M,
 ) -> tuple[np.ndarray, int]:
-    """Draw projected LiDAR points and return the visible count."""
+    """Draw projected LiDAR points far to near and return the visible count."""
     overlay = image_bgr.copy()
     uv, depth = _project_debug_points(points_xyz, camera, transform, min_depth_m)
     if len(uv) == 0:
         return overlay, 0
-    depth_norm = cv2.normalize(depth, None, 0, 255, cv2.NORM_MINMAX).astype(np.uint8)
-    colors = cv2.applyColorMap(depth_norm.reshape(-1, 1), cv2.COLORMAP_TURBO)
+    colors = _depth_colors(depth, min_depth_m, color_max_depth_m)
     _draw_projected_pixels(overlay, uv, colors, point_radius_px)
     return overlay, int(len(uv))
 
@@ -233,6 +268,18 @@ class ProjectionDebugNode(Node):
             if args.min_depth_m is not None
             else float(projection_config.get('min_depth_m', 0.2))
         )
+        self.color_max_depth_m = (
+            float(args.color_max_depth_m)
+            if args.color_max_depth_m is not None
+            else float(projection_config.get(
+                'color_max_depth_m', DEFAULT_COLOR_MAX_DEPTH_M
+            ))
+        )
+        if self.color_max_depth_m <= self.min_depth_m:
+            raise ValueError(
+                f'color_max_depth_m {self.color_max_depth_m} must exceed '
+                f'min_depth_m {self.min_depth_m}'
+            )
         self.max_points = int(args.max_points)
         self.point_radius_px = int(args.point_radius)
         self.publish_period_sec = 0.0
@@ -245,14 +292,11 @@ class ProjectionDebugNode(Node):
         self.publisher = ProjectionPublisher(self, output_topic)
         images = sensors_config.get('images', {})
         lidar = sensors_config.get('lidar', {})
-        transport = str(images.get('image_transport', 'raw')).lower()
-        msg_type = CompressedImage if transport == 'compressed' else Image
-        topic_key = 'compressed_topic' if transport == 'compressed' else 'raw_topic'
-        image_config = images.get(self.camera_name, {})
-        image_topic = image_config.get(
-            topic_key,
-            f'/perception/camera/{self.camera_name}/source/image_raw',
+        transport, image_topic = configured_image_topic(
+            sensors_config, self.camera_name
         )
+        msg_type = CompressedImage if transport == 'compressed' else Image
+        image_config = images.get(self.camera_name, {})
         cloud_topic = lidar.get('points_topic', '/ouster/points')
         self.image_sub = message_filters.Subscriber(
             self, msg_type, image_topic, qos_profile=qos_profile(image_config.get('qos', {}))
@@ -404,6 +448,7 @@ class ProjectionDebugNode(Node):
                 self.transform,
                 self.min_depth_m,
                 self.point_radius_px,
+                self.color_max_depth_m,
             )
             self._draw_status(overlay, visible_count, len(points), image, cloud)
             self.publisher.publish(
@@ -420,6 +465,8 @@ class ProjectionDebugNode(Node):
         lines = [
             f'{self.camera_name} projection debug',
             f'visible: {visible_count}/{used_count}  radius: {self.point_radius_px}px',
+            f'depth color: {self.min_depth_m:.1f}-{self.color_max_depth_m:.1f}m '
+            '(near on top)',
             f'image: {image.frame_id}  cloud: {cloud.frame_id}',
         ]
         if self.artifact_warning:

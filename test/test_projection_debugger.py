@@ -7,6 +7,7 @@ try:
     from the_calibrator.calibration.projection import CameraModel, Transform
     from the_calibrator.tools.projection_debugger import (
         _parse_args,
+        _depth_colors,
         _draw_debug_overlay,
         _draw_projected_pixels,
         _project_debug_points,
@@ -44,6 +45,53 @@ def test_projection_debugger_projects_center_point_with_distortion_path():
     )
     np.testing.assert_allclose(uv, [[800.0, 600.0]])
     np.testing.assert_allclose(depth, [4.0])
+
+
+def test_projection_debugger_orders_projected_points_far_to_near():
+    """Painting order must end on the nearest point so it stays visible."""
+    camera = CameraModel.from_values(1600, 1200, 800.0, 800.0, 800.0, 600.0)
+    # Three points on the same optical ray, supplied nearest first.
+    points = np.array([[0.0, 0.0, 2.0], [0.0, 0.0, 8.0], [0.0, 0.0, 5.0]])
+    uv, depth = _project_debug_points(
+        points,
+        camera,
+        Transform.identity(),
+        min_depth_m=0.2,
+    )
+    np.testing.assert_allclose(depth, [8.0, 5.0, 2.0])
+    np.testing.assert_allclose(uv, [[800.0, 600.0]] * 3)
+
+
+def test_projection_debugger_colors_the_nearest_point_last():
+    """The nearest point's color survives when several share one pixel."""
+    camera = CameraModel.from_values(1600, 1200, 800.0, 800.0, 800.0, 600.0)
+    image = np.zeros((1200, 1600, 3), dtype=np.uint8)
+    overlay, count = _draw_debug_overlay(
+        image,
+        np.array([[0.0, 0.0, 25.0], [0.0, 0.0, 1.0]]),
+        camera,
+        Transform.identity(),
+        min_depth_m=0.2,
+        point_radius_px=1,
+        color_max_depth_m=30.0,
+    )
+    assert count == 2
+    near_color = _depth_colors(np.array([1.0]), 0.2, 30.0).reshape(3)
+    np.testing.assert_array_equal(overlay[600, 800], near_color)
+
+
+def test_projection_debugger_depth_colors_use_a_fixed_range():
+    """Identical depths map to identical colors regardless of the other points."""
+    lonely = _depth_colors(np.array([10.0]), 0.2, 30.0).reshape(3)
+    crowded = _depth_colors(
+        np.array([0.5, 10.0, 29.0]), 0.2, 30.0
+    ).reshape(-1, 3)[1]
+    np.testing.assert_array_equal(lonely, crowded)
+    # Out-of-range depths clamp instead of rescaling the palette.
+    np.testing.assert_array_equal(
+        _depth_colors(np.array([500.0]), 0.2, 30.0),
+        _depth_colors(np.array([30.0]), 0.2, 30.0),
+    )
 
 
 def test_projection_debugger_samples_points_deterministically():

@@ -184,6 +184,8 @@ live image/cloud frame이 extrinsic target/source frame과 다르거나 live 해
 
 기본 launch 설정은 camera `both`, 3 Hz, 30k points, radius 2입니다. 출력은 `/the_calibrator/projection/<left|right>/image`입니다.
 
+투영점은 먼 점부터 그려서 가까운 점이 위에 남습니다. depth 색상은 `projection.min_depth_m`~`projection.color_max_depth_m`(기본 30 m) 고정 범위를 쓰므로 한 색이 항상 같은 거리를 의미하고 프레임 간 비교가 됩니다. `color_max_depth_m:=` 또는 `--color-max-depth-m`으로 조정합니다.
+
 ### `calib_home`
 
 파일시스템과 best-effort `ros2 topic list`를 이용하는 rich 기반 대화형 허브입니다. 환경, left/right intrinsic, left/right extrinsic, 검증 단계를 `OK`/`STALE`/`MISSING` 아이콘으로 보여 주고 첫 미충족 단계의 명령을 추천합니다.

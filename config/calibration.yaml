@@ -77,7 +77,8 @@ extrinsic:
 
 projection:
   min_depth_m: 0.2
-  publish_debug_topic: true
+  # Fixed depth-to-color range so one color means one distance across frames.
+  color_max_depth_m: 30.0
   debug_topics:
     left: /the_calibrator/projection/left/image
     right: /the_calibrator/projection/right/image
