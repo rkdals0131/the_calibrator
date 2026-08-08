@@ -7,17 +7,14 @@ charuco:
   marker_length_m: 0.045
   dictionary: DICT_5X5_50
 
-focus:
-  roi_mode: full_image
-  weights:
-    laplacian_var: 0.35
-    tenengrad: 0.25
-    brenner: 0.10
-    fft_high_freq: 0.10
-    charuco_corner_count: 0.10
-    charuco_corner_quality: 0.10
+# Physical board is 9x10 squares, so OpenCV detects 8x9 internal corners.
+checkerboard:
+  squares_x: 9
+  squares_y: 10
+  square_length_m: 0.07
 
 intrinsic:
+  default_target: checkerboard
   min_captures: 10
   quality_labels:
     good_rms_px: 0.5
@@ -43,6 +40,9 @@ intrinsic:
   save_capture_frames: false
   display:
     show_coverage_hud: true
+    target_fps: 30.0
+    preview_scale: 0.5
+    preview_detect_hz: 30.0
 
 extrinsic:
   min_correspondences: 6

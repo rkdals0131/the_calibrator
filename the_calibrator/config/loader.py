@@ -52,23 +52,20 @@ def _resolve_storage_root(
     package_root: Path,
     calib_dir: str | Path | None = None,
 ) -> dict[str, Any]:
-    """Resolve calibration data outside installed package code by default."""
+    """Resolve calibration data against the source package by default."""
     storage = sensors.setdefault('storage', {})
-    configured = calib_dir or os.environ.get('THE_CALIBRATOR_DATA_DIR')
-    if configured is None:
-        configured = storage.get('root_dir')
-    if configured:
-        root = Path(configured).expanduser()
+    override = calib_dir or os.environ.get('THE_CALIBRATOR_DATA_DIR')
+    if override:
+        root = Path(override).expanduser()
         if not root.is_absolute():
             raise ValueError(
-                'storage.root_dir must be absolute; use --calib-dir or '
-                'THE_CALIBRATOR_DATA_DIR'
+                '--calib-dir and THE_CALIBRATOR_DATA_DIR must be absolute'
             )
     else:
-        xdg_data = Path(
-            os.environ.get('XDG_DATA_HOME', Path.home() / '.local' / 'share')
-        ).expanduser()
-        root = xdg_data / PACKAGE_NAME
+        configured = storage.get('root_dir') or 'calib_data'
+        root = Path(configured).expanduser()
+        if not root.is_absolute():
+            root = package_root / root
     storage['root_dir'] = str(root)
     storage['legacy_root_dir'] = str(package_root / 'calib_data')
     return sensors

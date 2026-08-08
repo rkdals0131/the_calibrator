@@ -7,8 +7,6 @@ from types import SimpleNamespace
 from rich.console import Console
 
 from the_calibrator.storage.artifacts import (
-    bound_artifact,
-    publish_extrinsic_run,
     publish_intrinsic_run,
 )
 from the_calibrator.storage.status import (
@@ -32,85 +30,79 @@ def _intrinsic(rms=0.4):
     }
 
 
-def _extrinsic(camera):
-    return {
-        'source_frame': 'os_lidar',
-        'target_frame': f'{camera}_cam_optical_frame',
-        'image_size': [800, 600],
-        'correspondence_count': 10,
-        'quality': {'mean_error_px': 1.0, 'p95_error_px': 2.0},
-    }
-
-
 def _configs(tmp_path):
-    sensors = {'storage': {'root_dir': str(tmp_path)}}
+    sensors = {
+        'storage': {'root_dir': str(tmp_path)},
+        'images': {
+            'image_transport': 'compressed',
+            'camera': {
+                'compressed_topic': (
+                    '/the_calibrator/camera/image_raw/compressed'
+                ),
+            },
+        },
+    }
     calibration = {
         'intrinsic': {
+            'default_target': 'checkerboard',
             'min_captures': 10,
             'quality_labels': {'usable_rms_px': 1.0},
-        },
-        'extrinsic': {
-            'quality': {'max_mean_error_px': 5.0, 'max_p95_error_px': 8.0},
         },
     }
     return sensors, calibration
 
 
-def _publish_pair(tmp_path, camera):
-    intrinsic = publish_intrinsic_run(
-        tmp_path, camera=camera, intrinsic_data=_intrinsic(), status='accepted'
-    )
-    intrinsic_path = bound_artifact(
-        intrinsic, 'intrinsic_artifact', 'intrinsic_sha256'
-    )
-    publish_extrinsic_run(
-        tmp_path,
-        camera=camera,
-        intrinsic_path=intrinsic_path,
-        correspondences_data={'points': [[0, 0, 1, 1, 1]]},
-        extrinsic_data=_extrinsic(camera),
-        status='accepted',
-    )
-
-
-def test_scan_is_read_only_and_recommends_left_first(tmp_path, monkeypatch):
-    """Repeated scans do not write and choose left intrinsic deterministically."""
+def test_scan_is_read_only_and_recommends_generic_intrinsic(tmp_path, monkeypatch):
+    """Repeated scans do not write and recommend the neutral camera workflow."""
     import the_calibrator.storage.status as status
 
     monkeypatch.setattr(
         status, '_environment_status',
-        lambda _sensors: StageStatus('environment', OK, 'test environment'),
+        lambda _sensors: StageStatus('실행 환경', OK, '테스트 환경'),
     )
     sensors, calibration = _configs(tmp_path)
     before = sorted(path.relative_to(tmp_path) for path in tmp_path.rglob('*'))
-    report = scan_pipeline(sensors, calibration, check_topics=False)
+    report = scan_pipeline(
+        sensors,
+        calibration,
+        check_topics=False,
+        device='/dev/video6',
+        target='checkerboard',
+    )
     after = sorted(path.relative_to(tmp_path) for path in tmp_path.rglob('*'))
     assert before == after
-    assert report.next_command.endswith('camera:=left')
-    assert 'intrinsic left' in report.next_message
+    assert report.next_command.endswith(
+        'device:=/dev/video6 target:=checkerboard'
+    )
+    assert 'camera 카메라 인트린직' in report.next_message
 
 
-def test_new_intrinsic_marks_bound_extrinsic_stale(tmp_path, monkeypatch):
-    """Changing accepted intrinsic breaks the old extrinsic freshness chain."""
+def test_accepted_generic_intrinsic_completes_current_hmi_stage(
+    tmp_path, monkeypatch
+):
+    """The current HMI stops at the accepted neutral intrinsic artifact."""
     import the_calibrator.storage.status as status
 
     monkeypatch.setattr(
         status, '_environment_status',
-        lambda _sensors: StageStatus('environment', OK, 'test environment'),
+        lambda _sensors: StageStatus('실행 환경', OK, '테스트 환경'),
     )
-    _publish_pair(tmp_path, 'left')
-    _publish_pair(tmp_path, 'right')
     publish_intrinsic_run(
-        tmp_path, camera='left', intrinsic_data=_intrinsic(0.3), status='accepted'
+        tmp_path,
+        camera='camera',
+        intrinsic_data=_intrinsic(0.3),
+        status='accepted',
     )
     sensors, calibration = _configs(tmp_path)
     report = scan_pipeline(sensors, calibration, check_topics=False)
-    left_extrinsic = next(
-        stage for stage in report.stages if stage.name == 'extrinsic left'
+    intrinsic = next(
+        stage
+        for stage in report.stages
+        if stage.name == 'camera 카메라 인트린직'
     )
-    assert left_extrinsic.state == 'STALE'
-    assert 'bound intrinsic' in left_extrinsic.detail
-    assert report.next_command.endswith('camera:=left')
+    assert intrinsic.state == OK
+    assert intrinsic.detail == 'RMS 0.300px / 유효 촬영 20장'
+    assert report.next_message.startswith('카메라 인트린직 결과가 준비')
 
 
 def test_required_topics_come_from_sensor_config():
@@ -118,16 +110,10 @@ def test_required_topics_come_from_sensor_config():
     sensors = {
         'images': {
             'image_transport': 'raw',
-            'left': {'raw_topic': '/perception/camera/left/source/image_raw'},
-            'right': {'raw_topic': '/perception/camera/right/source/image_raw'},
+            'camera': {'raw_topic': '/the_calibrator/camera/image_raw'},
         },
-        'lidar': {'points_topic': '/ouster/points'},
     }
-    assert required_topics(sensors) == [
-        '/perception/camera/left/source/image_raw',
-        '/perception/camera/right/source/image_raw',
-        '/ouster/points',
-    ]
+    assert required_topics(sensors) == ['/the_calibrator/camera/image_raw']
     assert required_topics({}) == []
 
 
@@ -144,7 +130,7 @@ def test_environment_status_does_not_require_direct_camera_devices(monkeypatch):
         },
     })
     assert result == StageStatus(
-        'environment', OK, 'runtime dependencies available'
+        '실행 환경', OK, '필요한 프로그램이 준비됨'
     )
 
 
@@ -152,11 +138,16 @@ def _report():
     """Build one synthetic pipeline report for rendering and dispatch."""
     return PipelineReport(
         (
-            StageStatus('environment', OK, 'test environment'),
-            StageStatus('intrinsic left', 'MISSING', 'no accepted run'),
+            StageStatus('실행 환경', OK, '테스트 환경'),
+            StageStatus(
+                'camera 카메라 인트린직',
+                'MISSING',
+                '승인된 결과가 아직 없음',
+            ),
         ),
-        'Run intrinsic left: no accepted run',
-        'ros2 launch the_calibrator intrinsic.launch.py camera:=left',
+        'camera 카메라 인트린직을 측정하세요: 승인된 결과가 아직 없음',
+        'ros2 launch the_calibrator intrinsic_bringup.launch.py '
+        'device:=/dev/video2 target:=checkerboard',
     )
 
 
@@ -194,7 +185,7 @@ def test_catalog_matches_status_recommended_command(tmp_path, monkeypatch):
 
     monkeypatch.setattr(
         status, '_environment_status',
-        lambda _sensors: StageStatus('environment', OK, 'test environment'),
+        lambda _sensors: StageStatus('실행 환경', OK, '테스트 환경'),
     )
     sensors, calibration = _configs(tmp_path)
     report = scan_pipeline(sensors, calibration, check_topics=False)
@@ -213,31 +204,36 @@ def test_resolve_action_preserves_config_context_for_launch_and_run():
     )
     argv = ui.resolve_action(
         intrinsic,
-        'right',
+        '/dev/video6',
+        'charuco',
         '/data',
         '/tmp/sensors.yaml',
         '/tmp/calibration.yaml',
     )
     assert argv == (
-        'ros2', 'launch', 'the_calibrator', 'intrinsic.launch.py',
-        'camera:=right',
+        'ros2', 'launch', 'the_calibrator', 'intrinsic_bringup.launch.py',
+        'device:=/dev/video6',
+        'target:=charuco',
         'sensors_config:=/tmp/sensors.yaml',
         'calibration_config:=/tmp/calibration.yaml',
         'calib_dir:=/data',
     )
-    focus = next(
-        action for action in ui.action_catalog(None) if action.key == '5'
+
+    extrinsic = next(
+        action for action in ui.action_catalog(None) if action.key == '2'
     )
     assert ui.resolve_action(
-        focus,
-        None,
-        '/data',
-        '/tmp/sensors.yaml',
-        '/tmp/calibration.yaml',
+        extrinsic,
+        camera='right',
+        calib_dir='/data',
+        sensors_config='/tmp/sensors.yaml',
+        calibration_config='/tmp/calibration.yaml',
     ) == (
-        'ros2', 'run', 'the_calibrator', 'live_focus_fov',
-        '--sensors-config', '/tmp/sensors.yaml',
-        '--calibration-config', '/tmp/calibration.yaml',
+        'ros2', 'launch', 'the_calibrator', 'extrinsic.launch.py',
+        'camera:=right',
+        'sensors_config:=/tmp/sensors.yaml',
+        'calibration_config:=/tmp/calibration.yaml',
+        'calib_dir:=/data',
     )
 
 
@@ -253,36 +249,38 @@ def test_render_dashboard_shows_stages_and_next_command():
         clear=False,
     )
     text = console.export_text()
-    assert 'intrinsic left' in text
+    assert 'camera 카메라 인트린직' in text
     assert '❌' in text
-    assert 'intrinsic.launch.py' in text
+    assert '현재 상태' in text
+    assert '다음 행동' in text
     assert '/data/calib' in text
-    assert 'Quit' in text
+    assert '종료' in text
 
 
 def test_quality_report_renders_published_runs(tmp_path):
-    """The V menu report shows RMS, gates, and intrinsic freshness."""
-    _publish_pair(tmp_path, 'left')
+    """The V menu report shows the neutral camera intrinsic statistics."""
+    publish_intrinsic_run(
+        tmp_path,
+        camera='camera',
+        intrinsic_data=_intrinsic(),
+        status='accepted',
+    )
     _sensors, calibration = _configs(tmp_path)
     summary = ui.quality_summary(tmp_path, calibration)
-    assert summary[('left', 'intrinsic')] is not None
-    assert summary[('right', 'intrinsic')] is None
+    assert summary[('camera', 'intrinsic')] is not None
     console = Console(record=True, width=200)
     ui.render_quality_report(console, summary, calibration, tmp_path)
     text = console.export_text()
-    assert 'left intrinsic' in text
+    assert 'camera 카메라 인트린직' in text
     assert 'RMS' in text
     assert 'GOOD' in text
-    assert 'mean error' in text
-    assert 'accepted latest와 일치' in text
-    assert 'accepted run 없음' in text
 
 
 def test_latest_debug_images_lists_newest_run_per_kind(tmp_path):
     """Debug listing finds run-local debug PNGs, including rejected runs."""
     publish_intrinsic_run(
         tmp_path,
-        camera='left',
+        camera='camera',
         intrinsic_data=_intrinsic(),
         status='rejected',
         extra_artifacts={'debug/coverage_heatmap.png': b'PNG'},
@@ -290,10 +288,31 @@ def test_latest_debug_images_lists_newest_run_per_kind(tmp_path):
     entries = ui.latest_debug_images(tmp_path)
     assert len(entries) == 1
     label, path = entries[0]
-    assert 'left intrinsic' in label
+    assert 'camera intrinsic' in label
     assert '(rejected)' in label
     assert path.name == 'coverage_heatmap.png'
     assert path.is_file()
+
+
+def test_debug_images_follow_manifest_after_nested_folder_rename(tmp_path):
+    """Debug discovery uses recursive manifests and stable run IDs."""
+    run = publish_intrinsic_run(
+        tmp_path,
+        camera='camera',
+        intrinsic_data=_intrinsic(),
+        status='rejected',
+        run_id='stable-camera-run',
+        extra_artifacts={'debug/coverage_heatmap.png': b'PNG'},
+    )
+    renamed = tmp_path / 'runs' / 'manual' / 'renamed-folder'
+    renamed.parent.mkdir()
+    run.directory.rename(renamed)
+
+    entries = ui.latest_debug_images(tmp_path)
+
+    assert len(entries) == 1
+    assert 'stable-camera-run' in entries[0][0]
+    assert entries[0][1] == renamed / 'debug' / 'coverage_heatmap.png'
 
 
 def test_dispatch_quit_and_rescan_do_not_run_commands(tmp_path):
@@ -318,7 +337,7 @@ def test_dispatch_quit_and_rescan_do_not_run_commands(tmp_path):
     assert calls == []
 
 
-def test_dispatch_menu_one_runs_launch_without_timeout(tmp_path):
+def test_dispatch_menu_one_runs_launch_without_timeout(tmp_path, monkeypatch):
     """Menu 1 resolves prompts into launch argv and runs untimed."""
     calls = []
     args = calib_home._parse_args([
@@ -333,22 +352,67 @@ def test_dispatch_menu_one_runs_launch_without_timeout(tmp_path):
         package_share=tmp_path,
     )
     console = Console(record=True, width=120)
+    monkeypatch.setattr(
+        ui,
+        'capture_devices',
+        lambda: (
+            ('/dev/video2', 'test camera'),
+            ('/dev/video6', 'test camera 2'),
+        ),
+    )
     keep = calib_home._dispatch(
         console, '1', _report(), configs, args,
-        reader=_reader(['2', 'y', '']),
+        reader=_reader(['2', '2', 'y', '']),
         runner=_recording_runner(calls),
     )
     assert keep is True
     assert len(calls) == 1
     argv, kwargs = calls[0]
     assert argv == [
-        'ros2', 'launch', 'the_calibrator', 'intrinsic.launch.py',
-        'camera:=right',
+        'ros2', 'launch', 'the_calibrator', 'intrinsic_bringup.launch.py',
+        'device:=/dev/video6',
+        'target:=charuco',
         'sensors_config:=/tmp/sensors.yaml',
         'calibration_config:=/tmp/calibration.yaml',
         'calib_dir:=/tmp/calib',
     ]
     assert kwargs == {'check': False}
+
+
+def test_dispatch_menu_two_selects_camera_and_runs_extrinsic(tmp_path):
+    """Menu 2 launches camera-LiDAR extrinsic for the selected camera."""
+    calls = []
+    args = calib_home._parse_args([
+        '--no-topics',
+        '--sensors-config', '/tmp/sensors.yaml',
+        '--calibration-config', '/tmp/calibration.yaml',
+        '--calib-dir', '/tmp/calib',
+    ])
+    configs = SimpleNamespace(
+        sensors={'storage': {'root_dir': str(tmp_path)}},
+        calibration={},
+        package_share=tmp_path,
+    )
+    console = Console(record=True, width=120)
+
+    keep = calib_home._dispatch(
+        console,
+        '2',
+        _report(),
+        configs,
+        args,
+        reader=_reader(['2', 'y', '']),
+        runner=_recording_runner(calls),
+    )
+
+    assert keep is True
+    assert calls[0][0] == [
+        'ros2', 'launch', 'the_calibrator', 'extrinsic.launch.py',
+        'camera:=right',
+        'sensors_config:=/tmp/sensors.yaml',
+        'calibration_config:=/tmp/calibration.yaml',
+        'calib_dir:=/tmp/calib',
+    ]
 
 
 def test_dispatch_enter_runs_recommended_command(tmp_path):
@@ -372,8 +436,9 @@ def test_dispatch_enter_runs_recommended_command(tmp_path):
         runner=_recording_runner(calls),
     )
     assert calls[0][0] == [
-        'ros2', 'launch', 'the_calibrator', 'intrinsic.launch.py',
-        'camera:=left',
+        'ros2', 'launch', 'the_calibrator', 'intrinsic_bringup.launch.py',
+        'device:=/dev/video2',
+        'target:=checkerboard',
         'sensors_config:=/tmp/sensors.yaml',
         'calibration_config:=/tmp/calibration.yaml',
         'calib_dir:=/tmp/calib',
@@ -383,9 +448,11 @@ def test_dispatch_enter_runs_recommended_command(tmp_path):
 def test_report_json_round_trips():
     """The JSON report parses and keeps stages plus the next action."""
     parsed = json.loads(calib_home.report_json(_report()))
-    assert parsed['next_command'].endswith('camera:=left')
+    assert parsed['next_command'].endswith(
+        'device:=/dev/video2 target:=checkerboard'
+    )
     assert parsed['stages'][0] == {
-        'name': 'environment',
+        'name': '실행 환경',
         'state': 'OK',
-        'detail': 'test environment',
+        'detail': '테스트 환경',
     }

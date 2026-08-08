@@ -38,7 +38,6 @@ setup(
     },
     entry_points={
         'console_scripts': [
-            'live_focus_fov = the_calibrator.tools.live_focus_fov:main',
             'intrinsic_calibrator = the_calibrator.tools.intrinsic_calibrator:main',
             'stereo_calibrator = the_calibrator.tools.stereo_calibrator:main',
             'extrinsic_calibrator = the_calibrator.tools.extrinsic_calibrator:main',

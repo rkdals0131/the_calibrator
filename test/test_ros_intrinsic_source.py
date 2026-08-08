@@ -1,4 +1,4 @@
-"""ROS adapter tests for the live focus image source."""
+"""ROS adapter tests for the intrinsic newest-frame source."""
 
 import time
 
@@ -13,33 +13,29 @@ try:
     from rclpy.node import Node
     from sensor_msgs.msg import CompressedImage, Image
 
-    from the_calibrator.ros.focus_image_source import RosFocusImageNode
+    from the_calibrator.ros.intrinsic_image_source import IntrinsicImageNode
 except Exception as exc:  # pragma: no cover - exercised only without ROS env
-    pytestmark = pytest.mark.skip(f'ROS focus dependencies unavailable: {exc}')
+    pytestmark = pytest.mark.skip(f'ROS intrinsic dependencies unavailable: {exc}')
 
 
 @pytest.mark.parametrize('transport', ['raw', 'compressed'])
-def test_ros_focus_node_retains_newest_frame_and_header_metadata(transport):
-    """Raw and compressed inputs preserve newest-frame identity and shape."""
+def test_intrinsic_source_retains_newest_frame_and_header(transport):
+    """Raw and compressed input preserve latest identity and metadata."""
     owns_ros_context = not rclpy.ok()
     if owns_ros_context:
         rclpy.init(args=None)
+    topic = f'/intrinsic/source/{transport}'
     config = {
         'images': {
             'image_transport': transport,
-            'left': {
-                'raw_topic': '/focus/left/raw',
-                'compressed_topic': '/focus/left/compressed',
+            'camera': {
+                'raw_topic': '/intrinsic/source/raw',
+                'compressed_topic': '/intrinsic/source/compressed',
             },
-            'right': {
-                'raw_topic': '/focus/right/raw',
-                'compressed_topic': '/focus/right/compressed',
-            },
-        }
+        },
     }
-    node = RosFocusImageNode(config)
-    publisher_node = Node(f'the_calibrator_focus_{transport}_publisher')
-    topic = f'/focus/left/{transport}'
+    node = IntrinsicImageNode(config, 'camera')
+    publisher_node = Node(f'intrinsic_{transport}_publisher')
     message_type = CompressedImage if transport == 'compressed' else Image
     publisher = publisher_node.create_publisher(message_type, topic, 10)
     executor = SingleThreadedExecutor()
@@ -47,7 +43,7 @@ def test_ros_focus_node_retains_newest_frame_and_header_metadata(transport):
     executor.add_node(publisher_node)
     try:
         image = np.zeros((6, 8, 3), dtype=np.uint8)
-        image[:, :, 1] = 200
+        image[:, :, 2] = 210
         if transport == 'raw':
             message = CvBridge().cv2_to_imgmsg(image, encoding='bgr8')
         else:
@@ -56,32 +52,32 @@ def test_ros_focus_node_retains_newest_frame_and_header_metadata(transport):
             message = CompressedImage()
             message.format = 'png'
             message.data = encoded.tobytes()
-        message.header.frame_id = 'left_cam_optical_frame'
-        message.header.stamp.sec = 42
+        message.header.frame_id = 'calibration_camera_optical_frame'
+        message.header.stamp.sec = 24
 
         deadline = time.time() + 3.0
         first = None
         while time.time() < deadline and first is None:
             publisher.publish(message)
             executor.spin_once(timeout_sec=0.05)
-            first = node.latest('left')
+            first = node.latest()
         assert first is not None
-        assert node.latest('left', first.sequence) is None
+        assert node.latest(first.sequence) is None
 
         deadline = time.time() + 3.0
         newest = None
         while time.time() < deadline and newest is None:
             publisher.publish(message)
             executor.spin_once(timeout_sec=0.05)
-            newest = node.latest('left', first.sequence)
+            newest = node.latest(first.sequence)
         assert newest is not None
         assert newest.sequence == first.sequence + 1
         assert newest.image.shape == (6, 8, 3)
-        assert newest.source.topic == f'/focus/left/{transport}'
+        assert newest.source.topic == topic
         assert newest.source.transport == transport
         assert (newest.source.width, newest.source.height) == (8, 6)
-        assert newest.source.frame_id == 'left_cam_optical_frame'
-        assert newest.source.stamp_sec == 42.0
+        assert newest.source.frame_id == 'calibration_camera_optical_frame'
+        assert newest.source.stamp_sec == 24.0
     finally:
         executor.remove_node(node)
         executor.remove_node(publisher_node)

@@ -19,15 +19,40 @@ def test_yaml_io_round_trips_numpy_values(tmp_path):
     assert data == {'array': [1.0, 2.0], 'scalar': 3.5}
 
 
-def test_explicit_storage_root_must_be_absolute(tmp_path):
-    """Relative output roots cannot accidentally resolve inside installed code."""
+def test_relative_storage_root_resolves_from_package(tmp_path):
+    """The configured calib_data path is anchored to the source package."""
+    sensors = tmp_path / 'sensors.yaml'
+    calibration = tmp_path / 'calibration.yaml'
+    write_yaml(sensors, {'storage': {'root_dir': 'calib_data'}})
+    write_yaml(calibration, {})
+
+    configs = load_config_set(sensors, calibration)
+    expected = _package_root_dir() / 'calib_data'
+    assert configs.sensors['storage']['root_dir'] == str(expected)
+
+
+def test_empty_storage_root_defaults_to_package_calib_data(tmp_path):
+    """An omitted output root uses the package's existing calib_data directory."""
+    sensors = tmp_path / 'sensors.yaml'
+    calibration = tmp_path / 'calibration.yaml'
+    write_yaml(sensors, {'storage': {'root_dir': None}})
+    write_yaml(calibration, {})
+
+    configs = load_config_set(sensors, calibration)
+    assert configs.sensors['storage']['root_dir'] == str(
+        _package_root_dir() / 'calib_data'
+    )
+
+
+def test_calib_dir_override_must_remain_absolute(tmp_path):
+    """An explicit CLI override is never interpreted relative to the CWD."""
     sensors = tmp_path / 'sensors.yaml'
     calibration = tmp_path / 'calibration.yaml'
     write_yaml(sensors, {'storage': {'root_dir': 'calib_data'}})
     write_yaml(calibration, {})
 
     with pytest.raises(ValueError, match='must be absolute'):
-        load_config_set(sensors, calibration)
+        load_config_set(sensors, calibration, calib_dir='other_calib')
 
 
 def test_calib_dir_override_is_used_outside_package(tmp_path):

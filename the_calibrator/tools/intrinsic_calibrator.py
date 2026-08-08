@@ -1,4 +1,4 @@
-"""ROS2/OpenCV ChArUco intrinsic calibration tool."""
+"""ROS2/OpenCV planar-target intrinsic calibration tool."""
 
 # flake8: noqa: E402
 
@@ -11,6 +11,7 @@ from datetime import datetime
 import os
 from pathlib import Path
 import sys
+import threading
 import time
 
 FONT_DIR_CANDIDATES = (
@@ -40,8 +41,7 @@ import numpy as np
 _configure_qt_fonts()
 
 import rclpy
-from rclpy.node import Node
-from sensor_msgs.msg import CompressedImage, Image
+from rclpy.executors import SingleThreadedExecutor
 
 from the_calibrator.calibration.diagnostics import (
     intrinsic_debug_artifacts,
@@ -49,13 +49,23 @@ from the_calibrator.calibration.diagnostics import (
     render_undistort_preview,
     reprojection_stats,
 )
+from the_calibrator.calibration.intrinsic_preview import (
+    IntrinsicPreviewAnalyzer,
+    IntrinsicPreviewConfig,
+    IntrinsicPreviewFrame,
+    IntrinsicPreviewResult,
+)
 from the_calibrator.calibration.intrinsic import (
+    calibrate_pinhole,
     calibrate_charuco_pinhole,
     camera_info_yaml,
     corner_coverage_heatmap,
     coverage_status,
 )
-from the_calibrator.charuco.board import config_from_mapping, create_board
+from the_calibrator.charuco.board import (
+    config_from_mapping as charuco_config_from_mapping,
+    create_board as create_charuco_board,
+)
 from the_calibrator.charuco.detector import CharucoDetector
 from the_calibrator.charuco.quality import (
     CaptureGateResult,
@@ -63,12 +73,14 @@ from the_calibrator.charuco.quality import (
     capture_gate_config_from_mapping,
     evaluate_capture,
 )
-from the_calibrator.config.loader import configured_image_topic, load_config_set
-from the_calibrator.ros.image_subscriber import (
-    decode_compressed_image,
-    decode_raw_image,
+from the_calibrator.checkerboard.board import (
+    config_from_mapping as checkerboard_config_from_mapping,
+    create_board as create_checkerboard_board,
 )
-from the_calibrator.ros.qos import qos_profile
+from the_calibrator.checkerboard.detector import CheckerboardDetector
+from the_calibrator.config.loader import load_config_set
+from the_calibrator.ros.intrinsic_image_source import IntrinsicImageNode
+from the_calibrator.ros.latest_frame import LatestFrameAnalyzer, RateMeter
 from the_calibrator.storage.artifacts import publish_intrinsic_run
 from the_calibrator.storage.calibration_paths import calibration_root
 from the_calibrator.storage.yaml_io import write_yaml
@@ -81,7 +93,7 @@ CAPTURE_FLASH_SEC = 0.6
 
 @dataclass
 class CaptureSession:
-    """Accepted intrinsic observations from the configured ROS image topic."""
+    """Accepted target observations from the configured ROS image topic."""
 
     corners: list = field(default_factory=list)
     ids: list = field(default_factory=list)
@@ -108,45 +120,15 @@ def _key_allowed(key: int, key_state: dict[int, float]) -> bool:
     return True
 
 
-class IntrinsicImageNode(Node):
-    """Store the latest image from one configured camera topic."""
-
-    def __init__(self, sensors_config: dict, camera: str) -> None:
-        """Create the ROS image subscriber."""
-        super().__init__('the_calibrator_intrinsic')
-        images = sensors_config.get('images', {})
-        camera_config = images.get(camera, {})
-        transport, self.topic = configured_image_topic(sensors_config, camera)
-        msg_type = CompressedImage if transport == 'compressed' else Image
-        self.transport = transport
-        self.latest_image = None
-        self.latest_meta = {}
-        self.create_subscription(
-            msg_type,
-            self.topic,
-            self._callback,
-            qos_profile(camera_config.get('qos', {})),
-        )
-
-    def _callback(self, msg) -> None:
-        """Decode and store the latest image."""
-        decoded = (
-            decode_compressed_image(msg)
-            if self.transport == 'compressed'
-            else decode_raw_image(msg)
-        )
-        self.latest_image = decoded.image_bgr
-        self.latest_meta = {
-            'encoding': decoded.encoding,
-            'frame_id': decoded.frame_id,
-            'stamp_sec': decoded.stamp_sec,
-        }
-
-
 def _parse_args(argv: list[str]) -> argparse.Namespace:
     """Parse command-line arguments."""
     parser = argparse.ArgumentParser()
-    parser.add_argument('--camera', choices=['left', 'right'], default='left')
+    parser.add_argument(
+        '--camera', choices=['camera', 'left', 'right'], default='camera'
+    )
+    parser.add_argument(
+        '--target', choices=['charuco', 'checkerboard'], default='checkerboard'
+    )
     parser.add_argument('--sensors-config', default=None)
     parser.add_argument('--calibration-config', default=None)
     parser.add_argument('--output', default=None)
@@ -284,8 +266,11 @@ def _draw_pose_bars(image, poses: list[CharucoPose], x_pos: int,
 
 def _overlay(image, camera: str, session: CaptureSession,
              gate: CaptureGateResult, args, calibration_config: dict,
-             show_hud: bool):
-    """Draw shortcuts, capture-gate evidence, coverage, and next action."""
+             show_hud: bool, preview: IntrinsicPreviewResult | None,
+             source_sequence: int, source_fps: float, source_age_ms: float,
+             display_fps: float, preview_lag: int,
+             preview_error: str | None = None):
+    """Draw live rates, capture feedback, coverage, and next action."""
     output = image.copy()
     fallback_size = (image.shape[1], image.shape[0])
     heatmap, status = _coverage_snapshot(
@@ -298,16 +283,41 @@ def _overlay(image, camera: str, session: CaptureSession,
         if status is not None and status.ready
         else 'Move board across image and vary tilt/distance'
     )
+    if preview_error:
+        preview_line = f'Preview error: {preview_error}'
+    elif preview is None:
+        preview_line = 'Preview: waiting for first lightweight detection'
+    else:
+        preview_label = 'BOARD DETECTED' if preview.visible else 'BOARD NOT FOUND'
+        preview_line = (
+            f'Preview: {preview_label} {preview.corner_count} | '
+            f'{preview.processing_ms:.1f} ms | lag {preview_lag}'
+        )
     lines = [
-        f'{camera} intrinsic captures: {len(session.corners)}',
-        f'Capture gate: {gate.reason}  blur={gate.blur_laplacian:.1f}',
+        f'{camera} {args.target} | captures {len(session.corners)}',
+        f'RX {source_fps:.1f} Hz | UI {display_fps:.1f} Hz | '
+        f'age {source_age_ms:.0f} ms | frame {source_sequence}',
+        preview_line,
+        f'Last: {gate.reason} | blur {gate.blur_laplacian:.1f}',
         cta,
-        'space/c: capture  u: undo  h: HUD  s: solve+save  q/esc: quit',
+        'SPACE/C capture | U undo | H HUD',
+        'S solve+save | Q/ESC quit',
     ]
+    panel_height = 18 + len(lines) * 21
+    panel_width = min(465, output.shape[1])
+    overlay_panel = output[:panel_height, :panel_width].copy()
+    shade = np.zeros_like(overlay_panel)
+    output[:panel_height, :panel_width] = cv2.addWeighted(
+        overlay_panel, 0.40, shade, 0.60, 0.0
+    )
     for idx, line in enumerate(lines):
-        color = (0, 255, 0) if idx != 1 or gate.accepted else (0, 180, 255)
-        cv2.putText(output, line, (12, 28 + idx * 24),
-                    cv2.FONT_HERSHEY_SIMPLEX, 0.65, color, 2,
+        color = (0, 255, 0)
+        if idx == 2 and (preview is None or not preview.visible):
+            color = (0, 180, 255)
+        if idx == 3 and not gate.accepted:
+            color = (0, 180, 255)
+        cv2.putText(output, line, (10, 21 + idx * 21),
+                    cv2.FONT_HERSHEY_SIMPLEX, 0.48, color, 1,
                     lineType=cv2.LINE_AA)
     return output
 
@@ -320,7 +330,7 @@ def _rainbow_bgr(index: int, total: int) -> tuple[int, int, int]:
 
 
 def _draw_charuco_corner_flash(image, corners, ids):
-    """Draw captured ChArUco internal chessboard corners without marker boxes."""
+    """Draw captured target corners without extra marker boxes."""
     output = image.copy()
     if corners is None or ids is None:
         return output
@@ -337,8 +347,8 @@ def _draw_charuco_corner_flash(image, corners, ids):
     return output
 
 
-def _display_frame(frame, detector, detection, capture_flash: dict) -> object:
-    """Return the normal detection overlay or the brief captured-corner flash."""
+def _display_frame(frame, capture_flash: dict) -> object:
+    """Return the latest live image or the brief captured-frame flash."""
     if (time.monotonic() < float(capture_flash.get('until', 0.0))
             and capture_flash.get('frame') is not None):
         return _draw_charuco_corner_flash(
@@ -346,19 +356,24 @@ def _display_frame(frame, detector, detection, capture_flash: dict) -> object:
             capture_flash.get('corners'),
             capture_flash.get('ids'),
         )
-    return detector.draw(frame, detection)
+    return frame.copy()
 
 
 def _save(args: argparse.Namespace, sensors_config: dict, calibration_config: dict,
           board, session: CaptureSession):
-    """Run ChArUco calibration and save a YAML result."""
+    """Run target calibration and save a YAML result."""
     minimum = _minimum_captures(args, calibration_config)
     if len(session.corners) < minimum:
         raise ValueError(f'Need at least {minimum} valid captures')
     if session.image_size is None:
-        raise ValueError('No valid ChArUco captures yet')
+        raise ValueError('No valid calibration-target captures yet')
     intrinsic = calibration_config.get('intrinsic', {})
-    result = calibrate_charuco_pinhole(
+    calibrate = (
+        calibrate_charuco_pinhole
+        if args.target == 'charuco'
+        else calibrate_pinhole
+    )
+    result = calibrate(
         session.corners,
         session.ids,
         board,
@@ -366,9 +381,25 @@ def _save(args: argparse.Namespace, sensors_config: dict, calibration_config: di
         intrinsic['quality_labels'],
         intrinsic.get('outlier_rejection'),
     )
-    data = camera_info_yaml(result, f'{args.camera}_camera')
+    camera_name = (
+        'calibration_camera'
+        if args.camera == 'camera'
+        else f'{args.camera}_camera'
+    )
+    data = camera_info_yaml(result, camera_name)
     data['calibration_date'] = datetime.now().strftime('%Y-%m-%d %H:%M:%S')
-    data['charuco'] = calibration_config.get('charuco', {})
+    data['target_type'] = args.target
+    if args.target == 'charuco':
+        data['charuco'] = calibration_config.get('charuco', {})
+    else:
+        checkerboard = dict(calibration_config.get('checkerboard', {}))
+        checkerboard['internal_corners_x'] = int(
+            checkerboard['squares_x']
+        ) - 1
+        checkerboard['internal_corners_y'] = int(
+            checkerboard['squares_y']
+        ) - 1
+        data['checkerboard'] = checkerboard
     heatmap = corner_coverage_heatmap(session.corners, session.image_size)
     data['corner_coverage_heatmap'] = heatmap
     data['captured_frame_count'] = len(session.frames)
@@ -430,40 +461,81 @@ def _show_undistort_preview(frame, result) -> None:
     cv2.imshow('the_calibrator undistort preview', preview)
 
 
+def _capture_full_resolution(
+    frame,
+    detector,
+    board,
+    gate_config,
+    session: CaptureSession,
+    logger,
+    capture_flash: dict,
+) -> CaptureGateResult:
+    """Detect and evaluate exactly one operator-selected source frame."""
+    captured_frame = frame.copy()
+    detection = detector.detect(captured_frame)
+    gate = evaluate_capture(
+        captured_frame,
+        detection,
+        board,
+        gate_config,
+        session.poses,
+        session.image_size,
+    )
+    corners = (
+        None if detection.charuco_corners is None
+        else detection.charuco_corners.copy()
+    )
+    ids = (
+        None if detection.charuco_ids is None
+        else detection.charuco_ids.copy()
+    )
+    capture_flash.update({
+        'until': time.monotonic() + CAPTURE_FLASH_SEC,
+        'frame': captured_frame,
+        'corners': corners if gate.accepted else None,
+        'ids': ids if gate.accepted else None,
+    })
+    if gate.accepted and gate.pose is not None:
+        session.corners.append(corners)
+        session.ids.append(ids)
+        session.frames.append(captured_frame)
+        session.poses.append(gate.pose)
+        if session.image_size is None:
+            session.image_size = (
+                captured_frame.shape[1], captured_frame.shape[0]
+            )
+        logger(
+            f'Captured {len(session.corners)} frames '
+            f'(corners={gate.corner_count}, blur={gate.blur_laplacian:.1f}, '
+            f'tilt={gate.pose.tilt_deg:.1f} deg, '
+            f'distance={gate.pose.distance_m:.2f} m)'
+        )
+    else:
+        logger(f'Capture rejected: {gate.reason}')
+    return gate
+
+
 def _handle_key(args: argparse.Namespace, configs, board, frame,
-                detection, gate: CaptureGateResult, session: CaptureSession,
-                logger,
-                key_state: dict[int, float],
+                capture_detector, gate_config, session: CaptureSession,
+                logger, key: int, key_state: dict[int, float],
                 capture_flash: dict, display_state: dict) -> bool:
     """Handle OpenCV keyboard shortcuts for intrinsic capture."""
-    raw_key = cv2.waitKey(1)
-    if raw_key < 0:
+    if key < 0:
         return False
-    key = raw_key & 0xFF
     if not _key_allowed(key, key_state):
         return False
     if key in (ord(' '), ord('c'), 13):
-        if gate.accepted and gate.pose is not None:
-            session.corners.append(detection.charuco_corners.copy())
-            session.ids.append(detection.charuco_ids.copy())
-            session.frames.append(frame.copy())
-            session.poses.append(gate.pose)
-            if session.image_size is None:
-                session.image_size = (frame.shape[1], frame.shape[0])
-            capture_flash.update({
-                'until': time.monotonic() + CAPTURE_FLASH_SEC,
-                'frame': frame.copy(),
-                'corners': detection.charuco_corners.copy(),
-                'ids': detection.charuco_ids.copy(),
-            })
-            logger(
-                f'Captured {len(session.corners)} frames '
-                f'(corners={gate.corner_count}, blur={gate.blur_laplacian:.1f}, '
-                f'tilt={gate.pose.tilt_deg:.1f} deg, '
-                f'distance={gate.pose.distance_m:.2f} m)'
-            )
-        else:
-            logger(f'Capture rejected: {gate.reason}')
+        if time.monotonic() < float(capture_flash.get('until', 0.0)):
+            return False
+        display_state['capture_gate'] = _capture_full_resolution(
+            frame,
+            capture_detector,
+            board,
+            gate_config,
+            session,
+            logger,
+            capture_flash,
+        )
     elif key == ord('u') and session.corners:
         session.corners.pop()
         session.ids.pop()
@@ -476,7 +548,7 @@ def _handle_key(args: argparse.Namespace, configs, board, frame,
         display_state['show_hud'] = not display_state.get('show_hud', True)
     elif key == ord('s'):
         if session.image_size is None:
-            logger('No valid ChArUco captures yet')
+            logger('No valid calibration-target captures yet')
         else:
             try:
                 logger('Solving intrinsic calibration...')
@@ -508,69 +580,282 @@ def _handle_key(args: argparse.Namespace, configs, board, frame,
     return False
 
 
-def _run_ros(args: argparse.Namespace, configs, board, detector) -> int:
+def _run_ros(
+    args: argparse.Namespace,
+    configs,
+    board,
+    capture_detector,
+    preview_detector,
+) -> int:
     """Run intrinsic calibration from a ROS image topic."""
     rclpy.init(args=None)
-    node = IntrinsicImageNode(configs.sensors, args.camera)
-    node.get_logger().info(
-        f'Subscribing to {args.camera} {node.transport} image topic: {node.topic}'
-    )
-    window = f'the_calibrator {args.camera} intrinsic'
-    cv2.namedWindow(window, cv2.WINDOW_NORMAL)
-    session = CaptureSession()
-    gate_config = capture_gate_config_from_mapping(configs.calibration)
-    key_state = {}
-    capture_flash = {}
-    display_config = configs.calibration.get('intrinsic', {}).get('display', {})
-    display_state = {
-        'show_hud': bool(display_config.get('show_coverage_hud', True))
-    }
+    node = None
+    executor = None
+    spin_thread = None
+    preview_worker = None
+    try:
+        node = IntrinsicImageNode(configs.sensors, args.camera)
+        executor = SingleThreadedExecutor()
+        executor.add_node(node)
+        spin_thread = threading.Thread(
+            target=executor.spin,
+            name='intrinsic_ros_receiver',
+        )
+        spin_thread.start()
+        node.get_logger().info(
+            f'Subscribing to {args.camera} {node.transport} image topic: '
+            f'{node.topic}'
+        )
+        window = f'the_calibrator {args.camera} intrinsic'
+        cv2.namedWindow(window, cv2.WINDOW_NORMAL)
+        cv2.resizeWindow(window, 800, 600)
+        session = CaptureSession()
+        gate_config = capture_gate_config_from_mapping(configs.calibration)
+        key_state = {}
+        capture_flash = {}
+        display_config = configs.calibration.get(
+            'intrinsic', {}
+        ).get('display', {})
+        preview_config = IntrinsicPreviewConfig.from_mapping(
+            configs.calibration
+        )
+        display_state = {
+            'show_hud': bool(display_config.get('show_coverage_hud', True)),
+            'capture_gate': CaptureGateResult(
+                False, 'press space for full-resolution capture'
+            ),
+        }
+        preview_lock = threading.Lock()
+        preview_state = {'result': None, 'error': None}
+
+        def on_preview(result: IntrinsicPreviewResult) -> None:
+            with preview_lock:
+                preview_state['result'] = result
+                preview_state['error'] = None
+
+        def on_preview_error(exc: Exception) -> None:
+            with preview_lock:
+                preview_state['error'] = str(exc)
+
+        preview_analyzer = IntrinsicPreviewAnalyzer(
+            preview_detector, preview_config
+        )
+        preview_worker = LatestFrameAnalyzer(
+            preview_analyzer,
+            on_preview,
+            on_preview_error,
+        )
+        current_frame = None
+        displayed_sequence = -1
+        next_preview_at = 0.0
+        display_rate = RateMeter()
+        display_period = 1.0 / preview_config.display_hz
+        next_display_at = time.monotonic()
+    except Exception:
+        _shutdown_intrinsic_runtime(
+            preview_worker, executor, spin_thread, node
+        )
+        raise
     try:
         while rclpy.ok():
-            rclpy.spin_once(node, timeout_sec=0.001)
-            if node.latest_image is None:
-                key = cv2.waitKey(1) & 0xFF
+            now = time.monotonic()
+            newest = node.latest(displayed_sequence)
+            if newest is not None:
+                current_frame = newest
+                displayed_sequence = newest.sequence
+                preview_due = (
+                    preview_config.detect_hz >= preview_config.display_hz
+                    or now >= next_preview_at
+                )
+                if preview_due:
+                    preview_worker.submit(
+                        newest.sequence,
+                        IntrinsicPreviewFrame(
+                            image=newest.image,
+                            captured_at=newest.captured_at,
+                            source_fps=newest.capture_fps,
+                        ),
+                    )
+                    next_preview_at = now + 1.0 / preview_config.detect_hz
+
+            if current_frame is None:
+                waiting = np.full((600, 800, 3), 25, dtype=np.uint8)
+                message = node.error() or f'Waiting for {node.topic}'
+                cv2.putText(
+                    waiting,
+                    message,
+                    (24, 60),
+                    cv2.FONT_HERSHEY_SIMPLEX,
+                    0.7,
+                    (0, 180, 255),
+                    2,
+                    lineType=cv2.LINE_AA,
+                )
+                cv2.imshow(window, waiting)
+                raw_key = cv2.waitKey(1)
+                key = -1 if raw_key < 0 else raw_key & 0xFF
                 if key in (27, ord('q')):
                     return 0
+                next_display_at = _wait_for_next_display(
+                    next_display_at, display_period
+                )
                 continue
-            frame = node.latest_image
-            detection = detector.detect(frame)
-            gate = evaluate_capture(
-                frame,
-                detection,
-                board,
-                gate_config,
-                session.poses,
-                session.image_size,
+
+            with preview_lock:
+                preview_result = preview_state['result']
+                preview_error = preview_state['error']
+            flash_active = (
+                now < float(capture_flash.get('until', 0.0))
+                and capture_flash.get('frame') is not None
+            )
+            preview_lag = (
+                0 if preview_result is None
+                else max(0, current_frame.sequence - preview_result.sequence)
+            )
+            preview_is_fresh = (
+                preview_result is not None
+                and preview_result.visible
+                and preview_lag <= 1
+            )
+            if preview_is_fresh:
+                live_display_frame = preview_result.image
+                capture_source_frame = preview_result.source_image
+                live_sequence = preview_result.sequence
+                live_source_fps = preview_result.source_fps
+                live_captured_at = preview_result.captured_at
+            else:
+                live_display_frame = current_frame.image
+                capture_source_frame = current_frame.image
+                live_sequence = current_frame.sequence
+                live_source_fps = current_frame.capture_fps
+                live_captured_at = current_frame.captured_at
+            shown_preview = (
+                capture_flash.get('preview')
+                if flash_active else preview_result
+            )
+            shown_sequence = int(
+                capture_flash.get('sequence', live_sequence)
+                if flash_active else live_sequence
+            )
+            shown_source_fps = float(
+                capture_flash.get('source_fps', live_source_fps)
+                if flash_active else live_source_fps
+            )
+            shown_captured_at = float(
+                capture_flash.get('captured_at', live_captured_at)
+                if flash_active else live_captured_at
+            )
+            shown_preview_lag = int(
+                capture_flash.get('preview_lag', preview_lag)
+                if flash_active else preview_lag
             )
             display_frame = _display_frame(
-                frame, detector, detection, capture_flash
+                live_display_frame, capture_flash
             )
+            measured_display_fps = display_rate.tick(now)
             cv2.imshow(window, _overlay(
                 display_frame,
                 args.camera,
                 session,
-                gate,
+                display_state['capture_gate'],
                 args,
                 configs.calibration,
                 display_state['show_hud'],
+                shown_preview,
+                shown_sequence,
+                shown_source_fps,
+                max(0.0, (now - shown_captured_at) * 1000.0),
+                measured_display_fps,
+                shown_preview_lag,
+                preview_error,
             ))
+            raw_key = cv2.waitKey(1)
+            key = -1 if raw_key < 0 else raw_key & 0xFF
             done = _handle_key(
-                args, configs, board, frame, detection, gate, session,
-                node.get_logger().info, key_state, capture_flash, display_state,
+                args,
+                configs,
+                board,
+                capture_source_frame,
+                capture_detector,
+                gate_config,
+                session,
+                node.get_logger().info,
+                key,
+                key_state,
+                capture_flash,
+                display_state,
             )
+            if (
+                key in (ord(' '), ord('c'), 13)
+                and not flash_active
+                and time.monotonic()
+                < float(capture_flash.get('until', 0.0))
+            ):
+                capture_flash.update({
+                    'preview': shown_preview,
+                    'preview_lag': shown_preview_lag,
+                    'sequence': shown_sequence,
+                    'source_fps': shown_source_fps,
+                    'captured_at': shown_captured_at,
+                })
             if done:
                 return 0
+            next_display_at = _wait_for_next_display(
+                next_display_at, display_period
+            )
         return 0
     finally:
-        cv2.destroyAllWindows()
-        node.destroy_node()
-        if rclpy.ok():
+        _shutdown_intrinsic_runtime(
+            preview_worker, executor, spin_thread, node
+        )
+
+
+def _shutdown_intrinsic_runtime(
+    preview_worker,
+    executor,
+    spin_thread,
+    node,
+) -> None:
+    """Release only the worker, executor, node, and windows owned here."""
+    if preview_worker is not None:
+        preview_worker.stop(timeout=5.0)
+    cv2.destroyAllWindows()
+    if executor is not None:
+        executor.shutdown(timeout_sec=2.0)
+    if spin_thread is not None:
+        spin_thread.join(timeout=2.0)
+        if spin_thread.is_alive() and rclpy.ok():
             rclpy.shutdown()
+            spin_thread.join(timeout=2.0)
+    if executor is not None and node is not None:
+        executor.remove_node(node)
+    if node is not None:
+        node.destroy_node()
+    if rclpy.ok():
+        rclpy.shutdown()
+
+
+def _wait_for_next_display(next_at: float, period: float) -> float:
+    """Pace the UI without accumulating catch-up iterations after a pause."""
+    scheduled = next_at + period
+    now = time.monotonic()
+    if scheduled <= now:
+        return now
+    time.sleep(scheduled - now)
+    return scheduled
+
+
+def _create_detector(target: str, board, high_accuracy: bool = True):
+    """Create one detector instance owned by exactly one execution thread."""
+    return (
+        CheckerboardDetector(board, high_accuracy=high_accuracy)
+        if target == 'checkerboard'
+        else CharucoDetector(board)
+    )
 
 
 def main(argv: list[str] | None = None) -> int:
-    """Run the live ChArUco intrinsic calibration workflow."""
+    """Run the live planar-target intrinsic calibration workflow."""
     _configure_stdout()
     args = _parse_args(list(sys.argv[1:] if argv is None else argv))
     configs = load_config_set(
@@ -578,10 +863,21 @@ def main(argv: list[str] | None = None) -> int:
         args.calibration_config,
         calib_dir=args.calib_dir,
     )
-    board_config = config_from_mapping(configs.calibration)
-    board = create_board(board_config)
-    detector = CharucoDetector(board)
-    return _run_ros(args, configs, board, detector)
+    if args.target == 'checkerboard':
+        board_config = checkerboard_config_from_mapping(configs.calibration)
+        board = create_checkerboard_board(board_config)
+    else:
+        board_config = charuco_config_from_mapping(configs.calibration)
+        board = create_charuco_board(board_config)
+    capture_detector = _create_detector(
+        args.target, board, high_accuracy=True
+    )
+    preview_detector = _create_detector(
+        args.target, board, high_accuracy=False
+    )
+    return _run_ros(
+        args, configs, board, capture_detector, preview_detector
+    )
 
 
 if __name__ == '__main__':

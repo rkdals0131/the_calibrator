@@ -314,13 +314,18 @@ def _run(args: argparse.Namespace, configs) -> int:
     captured_tokens: set[tuple[float, float]] = set()
     processed_token: tuple[float, float] | None = None
     detections = None
+    reported_error: str | None = None
+
+    def quit_requested() -> bool:
+        """Pump the OpenCV event loop so the window answers keys and redraws."""
+        return (cv2.waitKey(1) & 0xFF) in (27, ord('q'))
+
     try:
         while rclpy.ok():
             rclpy.spin_once(node, timeout_sec=0.01)
             sample = node.latest_sample
             if sample is None:
-                key = cv2.waitKey(1) & 0xFF
-                if key in (27, ord('q')):
+                if quit_requested():
                     return 0
                 continue
             if sample.token != processed_token:
@@ -333,16 +338,23 @@ def _run(args: argparse.Namespace, configs) -> int:
                         max_delta_sec=max_delta_sec,
                     )
                 except ValueError as exc:
-                    node.get_logger().error(str(exc))
+                    if str(exc) != reported_error:
+                        node.get_logger().error(str(exc))
+                        reported_error = str(exc)
                     processed_token = sample.token
                     detections = None
+                    if quit_requested():
+                        return 0
                     continue
+                reported_error = None
                 detections = (
                     detector.detect(sample.left_image),
                     detector.detect(sample.right_image),
                 )
                 processed_token = sample.token
             if detections is None:
+                if quit_requested():
+                    return 0
                 continue
             left_detection, right_detection = detections
             common_count = _common_corner_count(
@@ -384,23 +396,29 @@ def _run(args: argparse.Namespace, configs) -> int:
                         f'Need {args.min_captures} captures; have {len(observations)}'
                     )
                     continue
-                result = solve_stereo_charuco(
-                    observations,
-                    board,
-                    left_intrinsic.camera,
-                    right_intrinsic.camera,
-                    image_size,
-                    min_common_corners,
-                )
-                data = stereo_result_yaml(
-                    result,
-                    source_frame=left_frame,
-                    target_frame=right_frame,
-                    image_size=image_size,
-                    left_intrinsic=left_intrinsic.provenance,
-                    right_intrinsic=right_intrinsic.provenance,
-                )
-                output = write_yaml(_default_output(configs.sensors), data)
+                try:
+                    result = solve_stereo_charuco(
+                        observations,
+                        board,
+                        left_intrinsic.camera,
+                        right_intrinsic.camera,
+                        image_size,
+                        min_common_corners,
+                    )
+                    data = stereo_result_yaml(
+                        result,
+                        source_frame=left_frame,
+                        target_frame=right_frame,
+                        image_size=image_size,
+                        left_intrinsic=left_intrinsic.provenance,
+                        right_intrinsic=right_intrinsic.provenance,
+                    )
+                    output = write_yaml(_default_output(configs.sensors), data)
+                except Exception as exc:
+                    node.get_logger().error(
+                        f'Stereo solve failed; captures kept: {exc}'
+                    )
+                    continue
                 node.get_logger().info(
                     f'Saved {output}: RMS {result.rms_px:.4f}px, '
                     f'baseline {result.baseline_m:.6f}m, '

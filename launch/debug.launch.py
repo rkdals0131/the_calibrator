@@ -84,7 +84,7 @@ def generate_launch_description():
         DeclareLaunchArgument('max_points', default_value='30000'),
         DeclareLaunchArgument('publish_hz', default_value='3.0'),
         DeclareLaunchArgument('point_radius', default_value='2'),
-        DeclareLaunchArgument('queue_size', default_value='5'),
+        DeclareLaunchArgument('queue_size', default_value=''),
         DeclareLaunchArgument('slop_sec', default_value=''),
         DeclareLaunchArgument('allow_legacy_artifacts', default_value='false'),
         DeclareLaunchArgument('allow_stale_intrinsic', default_value='false'),

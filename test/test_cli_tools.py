@@ -109,7 +109,6 @@ def test_tool_modules_import():
         'the_calibrator.tools.calib_home',
         'the_calibrator.tools.calib_home_ui',
         'the_calibrator.tools.intrinsic_calibrator',
-        'the_calibrator.tools.live_focus_fov',
         'the_calibrator.tools.projection_debugger',
     ]
     for module in modules:
@@ -132,9 +131,75 @@ def test_intrinsic_save_key_debounce(monkeypatch):
 def test_intrinsic_cli_has_only_ros_image_input():
     """Intrinsic no longer exposes direct camera source or setting overrides."""
     args = intrinsic_calibrator._parse_args([])
+    assert args.camera == 'camera'
+    assert args.target == 'checkerboard'
     for name in ('source', 'device', 'width', 'height', 'fps', 'fourcc',
                  'exposure', 'gain'):
         assert not hasattr(args, name)
+
+
+def test_intrinsic_capture_detects_only_the_selected_full_frame(monkeypatch):
+    """Space capture runs the accurate detector once on the displayed source."""
+    frame = np.zeros((600, 800, 3), dtype=np.uint8)
+    frame[123, 456] = (7, 8, 9)
+    corners = np.array([
+        [[100.0, 100.0]],
+        [[200.0, 100.0]],
+        [[100.0, 200.0]],
+        [[200.0, 200.0]],
+    ], dtype=np.float32)
+    ids = np.arange(4, dtype=np.int32).reshape(-1, 1)
+
+    class Detector:
+        calls = 0
+
+        def detect(self, image):
+            self.calls += 1
+            assert image.shape == (600, 800, 3)
+            np.testing.assert_array_equal(image[123, 456], [7, 8, 9])
+            return SimpleNamespace(
+                charuco_corners=corners,
+                charuco_ids=ids,
+            )
+
+    pose = intrinsic_calibrator.CharucoPose(0.5, 0.5, 0.2, 15.0, 1.5)
+    accepted = intrinsic_calibrator.CaptureGateResult(
+        True,
+        'ready to capture',
+        corner_count=4,
+        blur_laplacian=100.0,
+        pose=pose,
+    )
+    monkeypatch.setattr(
+        intrinsic_calibrator,
+        'evaluate_capture',
+        lambda *_args, **_kwargs: accepted,
+    )
+    detector = Detector()
+    session = intrinsic_calibrator.CaptureSession()
+    display_state = {'show_hud': True}
+
+    done = intrinsic_calibrator._handle_key(
+        SimpleNamespace(),
+        SimpleNamespace(),
+        object(),
+        frame,
+        detector,
+        object(),
+        session,
+        lambda _message: None,
+        ord(' '),
+        {},
+        {},
+        display_state,
+    )
+
+    assert not done
+    assert detector.calls == 1
+    assert session.image_size == (800, 600)
+    assert len(session.frames) == 1
+    np.testing.assert_array_equal(session.frames[0], frame)
+    assert display_state['capture_gate'] is accepted
 
 
 def test_extrinsic_cli_has_only_synchronized_ros_input():

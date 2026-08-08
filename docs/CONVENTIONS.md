@@ -85,9 +85,22 @@ Projection 출력:
 
 동기화는 항상 `message_filters.ApproximateTimeSynchronizer`를 사용하고 기본값은 queue 20, slop 0.05 s입니다. 도구/launch override가 없는 한 `sensors.yaml`의 `sync` 값을 사용합니다.
 
-## 3. ChArUco 보드
+## 3. Calibration boards
 
-`config/calibration.yaml`이 유일한 보드 규격입니다.
+`config/calibration.yaml`이 유일한 보드 규격입니다. 현재 HMI 기본값은
+9×10 사각형, 한 변 70 mm checkerboard입니다.
+
+```yaml
+checkerboard:
+  squares_x: 9
+  squares_y: 10
+  square_length_m: 0.07
+```
+
+`squares_x/y`는 사각형 개수입니다. OpenCV pattern size는 8×9 내부 코너,
+총 72점이며 보드 좌표는 x 0.00–0.49 m, y 0.00–0.56 m입니다.
+
+기존 ChArUco는 `target:=charuco`에서 아래 규격을 사용합니다.
 
 ```yaml
 charuco:
@@ -181,4 +194,5 @@ Legacy flat YAML은 새 immutable run과 동일한 신뢰 수준으로 취급하
 - 활성 데이터 archive 디렉터리 이름은 `archive_260601`입니다. 과거 오타 `archieve_260601`을 사용하지 않습니다.
 - 문서 보관 위치는 `docs/archive/`입니다.
 - 보관 문서는 역사 기록이며 현재 config/CLI/storage 계약의 근거가 아닙니다.
-- 새 intrinsic/extrinsic 산출물은 패키지 소스의 `calib_data/`가 아니라 XDG 또는 명시적 calibration root에 씁니다.
+- 새 intrinsic/extrinsic 산출물의 기본 위치는 패키지 소스의
+  `calib_data/runs/`와 `calib_data/latest/`입니다.

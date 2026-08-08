@@ -8,7 +8,6 @@
 
 - left extrinsic의 저장 오차는 왜곡 미적용 mean 58.47 px / max 149.06 px였습니다. 같은 대응점을 왜곡 포함으로 재계산하면 mean 18.93 px / max 43.46 px였고, 지표 수정 뒤에도 대응점 품질 개선이 필요했습니다.
 - right extrinsic은 14개 대응점으로 풀었다고 기록됐지만 flat `right_correspondences.yaml`에는 5개만 남아 원래 solve를 재현할 수 없었습니다.
-- 초기 focus 경로는 1600×1200 전체 영상의 FFT 포함 지표를 GUI thread에서 좌·우 순차 계산했습니다. 외부 검토 환경에서 1장 약 263 ms였으며 실제 카메라에서 다시 측정할 필요가 있었습니다.
 
 이 사고 때문에 새 설계는 다음을 우선합니다.
 
@@ -68,7 +67,7 @@
 
 ### 1.8 immutable run + manifest + atomic write — intrinsic/extrinsic 완료
 
-- [x] XDG 또는 명시적 calibration root 아래 `runs/<run_id>/`를 사용합니다.
+- [x] 패키지 `calib_data` 또는 명시적 calibration root 아래 `runs/<run_id>/`를 사용합니다.
 - [x] intrinsic/extrinsic과 입력 artifact를 run-local 상대경로로 묶습니다.
 - [x] SHA-256 provenance와 manifest checksum을 기록합니다.
 - [x] temp file/run, flush, `fsync`, `os.replace()`로 publication합니다.
@@ -178,41 +177,29 @@
 
 ## 4. P1 운영성
 
-### 4.1 focus pipeline — 구조 개선 완료, 실기 성능 검증 미완료
-
-- [x] ROS callback executor와 카메라별 analysis worker를 display thread에서 분리했습니다.
-- [x] focus 구독은 depth 1로 제한해 middleware backlog 대신 newest frame을 받습니다.
-- [x] pending 분석은 newest frame 하나로 교체합니다.
-- [x] 분석 이미지는 0.25–0.5 scale, full/center/ChArUco ROI를 지원합니다.
-- [x] spatial metric, FFT, ChArUco detection rate를 분리했습니다.
-- [x] display FPS와 analysis FPS를 별도로 표시합니다.
-- [x] ROI 좌표 remap/worker/rate-limit 테스트가 있습니다.
-- [ ] 실제 좌·우 source image topic에서 지속 FPS/CPU와 장시간 안정성을 측정하지 않았습니다.
-
-### 4.2 의존성 명세 — 완료, lockfile 없음
+### 4.1 의존성 명세 — 완료, lockfile 없음
 
 - [x] `package.xml`에 ROS, OpenCV, NumPy, PyYAML, rich, Open3D 실행 의존성이 있습니다.
 - [x] `setup.py`에 `extrinsic-picker`, `dev`, `test` extras가 있습니다.
 - [ ] uv/pip reproducible lockfile은 없습니다.
 
-### 4.3 storage 위치 — 완료
+### 4.2 storage 위치 — 완료
 
-- [x] 기본값은 `$XDG_DATA_HOME/the_calibrator` 또는 `~/.local/share/the_calibrator`입니다.
+- [x] 기본값은 실제 소스 패키지의 `calib_data`입니다.
 - [x] `--calib-dir`와 `THE_CALIBRATOR_DATA_DIR`를 지원합니다.
-- [x] 상대 `storage.root_dir`를 거부합니다.
-- [x] 소스 `calib_data/`는 legacy fallback으로만 둡니다.
+- [x] 상대 `storage.root_dir`는 shell CWD가 아니라 소스 패키지 기준으로 해석합니다.
+- [x] 기존 flat `calib_data/*.yaml`은 같은 디렉터리의 legacy fallback으로 유지합니다.
 
-### 4.4 `calib_home` — 1차 구현 완료, HMI 확장 미완료
+### 4.3 `calib_home` — 상태 중심 단일 진입점
 
-- [x] ROS import 없이 config/filesystem/subprocess로 읽기 전용 스캔합니다.
-- [x] 환경, intrinsic L/R, extrinsic L/R, verification을 표시합니다.
-- [x] accepted quality와 intrinsic freshness를 `OK`/`STALE`/`MISSING`으로 판정합니다.
-- [x] 첫 미충족 단계를 left → right 순서로 하나만 추천합니다.
-- [x] Enter 실행 전 명령 전문을 보여 주고 `r`/`q`를 지원합니다.
-- [x] topic list는 timeout/failure를 non-blocking unknown으로 처리합니다.
-- [ ] config 3종/board 일관성의 상세 원인, 단계별 action catalog, stereo 상태는 없습니다.
-- [ ] focus/최종 육안 검증 수행 이력을 저장하지 않아 verification은 완료 상태가 되지 않습니다.
-- [ ] Rich TUI가 아니라 plain-text dashboard입니다.
+- [x] Rich 대시보드가 환경과 중립 `camera` intrinsic 상태를 읽기 전용으로 표시합니다.
+- [x] HMI에서 left/right 역할 대신 capture 가능한 `/dev/videoN` 포트를 표시합니다.
+- [x] 9×10 squares checkerboard와 기존 ChArUco를 선택할 수 있습니다.
+- [x] `intrinsic_bringup.launch.py`가 단일 `usb_cam` launch를 include해 한 명령으로 실행됩니다.
+- [x] Enter 추천 실행과 인트린직/익스트린직, `V`/`D`/`H`/`R`/`Q` 메뉴를 지원합니다.
+- [x] 품질 리포트는 `camera` accepted intrinsic의 RMS, per-view 통계, std, coverage를 표시합니다.
+- [x] 익스트린직 메뉴는 사용자가 left/right를 고르고 기존 accepted intrinsic을 사용합니다.
+- [ ] stereo와 projection은 HMI에서 노출하지 않습니다.
 
 ## 5. P2 구조와 범용성
 
@@ -243,9 +230,9 @@
 - [x] atomic YAML, immutable run, accepted latest, checksum corruption
 - [x] bound intrinsic stale 판정과 debugger override
 - [x] intrinsic capture gate, HUD 계산, per-view outlier re-solve
+- [x] 9×10-square checkerboard의 8×9 internal-corner mapping/detection/solve
 - [x] stereo solve와 live sample frame/size/slop contract
 - [x] organized PointCloud2 padding/field selection
-- [x] focus downscale/ROI/remap/rate/worker 동작
 - [x] `calib_home` 결정 로직
 
 CI:
@@ -258,12 +245,13 @@ CI:
 
 ### 다음 P0: 실제 시스템 신뢰성 증명
 
-1. 실차 topic/frame/QoS에서 left/right intrinsic을 새 XDG run으로 생성합니다.
+1. 9×10 checkerboard 실물로 `camera` intrinsic accepted run을 생성합니다.
 2. coverage/blur/outlier 기본 threshold가 실제 보드 운용에 맞는지 기록합니다.
-3. stereo를 실행해 baseline/epipolar 정합을 독립 측정과 비교합니다.
-4. camera별 extrinsic을 다양한 깊이 대응점으로 solve하고 residual review에서 승인합니다.
-5. accepted run으로 `projection_debugger`를 실행해 정적 장면 edge 정합을 확인합니다.
-6. 검증된 결과만 차량 정식 TF에 승격합니다.
+3. 실차 제어 데스크톱에서 포트를 확정한 뒤 `camera` 결과를 left/right 운용 계약으로 옮깁니다.
+4. stereo를 실행해 baseline/epipolar 정합을 독립 측정과 비교합니다.
+5. camera별 extrinsic을 다양한 깊이 대응점으로 solve하고 residual review에서 승인합니다.
+6. accepted run으로 `projection_debugger`를 실행해 정적 장면 edge 정합을 확인합니다.
+7. 검증된 결과만 차량 정식 TF에 승격합니다.
 
 ### 다음 구현 우선순위
 
@@ -271,8 +259,7 @@ CI:
 2. `calib_home`에 stereo와 실제 final-verification 기록 추가
 3. extrinsic full-cloud 즉시 overlay와 임의 correspondence 편집
 4. `extrinsic/cli.py` 남은 picker/capture orchestration 분리
-5. focus 실기 FPS/CPU 기준 확정과 장시간 실행 측정
-6. 새 GitHub CI workflow의 원격 green 확인과 필요 시 dependency 보정
+5. 새 GitHub CI workflow의 원격 green 확인과 필요 시 dependency 보정
 
 ## 8. 릴리스/승격 기준
 

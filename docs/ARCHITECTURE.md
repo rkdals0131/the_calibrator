@@ -1,6 +1,6 @@
 # the_calibrator 아키텍처
 
-2026-07-21 코드 기준 as-built 문서입니다. 미구현·부분 구현 항목은 [IMPROVEMENT_PLAN.md](IMPROVEMENT_PLAN.md), 좌표·토픽·보드·수식 규약은 [CONVENTIONS.md](CONVENTIONS.md)에 둡니다.
+2026-08-08 코드 기준 as-built 문서입니다. 미구현·부분 구현 항목은 [IMPROVEMENT_PLAN.md](IMPROVEMENT_PLAN.md), 좌표·토픽·보드·수식 규약은 [CONVENTIONS.md](CONVENTIONS.md)에 둡니다.
 
 ## 1. 경계와 실행 도구
 
@@ -8,8 +8,8 @@
 
 | console script | launch | 입력 | 주 출력 |
 |---|---|---|---|
-| `live_focus_fov` | - | ROS left/right image | focus OpenCV HUD |
 | `intrinsic_calibrator` | `intrinsic.launch.py` | selected ROS image | immutable intrinsic run + debug PNG |
+| intrinsic bringup | `intrinsic_bringup.launch.py` | one `/dev/videoN` via included `usb_cam` launch | neutral `camera` intrinsic session |
 | `stereo_calibrator` | `stereo.launch.py` | ROS left+right sync | timestamped stereo YAML |
 | `extrinsic_calibrator` | `extrinsic.launch.py` | selected image+cloud | immutable extrinsic run + debug PNG |
 | `projection_debugger` | `debug.launch.py` | ROS image+cloud sync | debug image topic |
@@ -20,23 +20,24 @@
 ```text
 the_calibrator/
 ├── calibration/
-│   ├── intrinsic.py    extended ChArUco calibration, outlier re-solve, coverage
+│   ├── intrinsic.py    planar-target calibration, outlier re-solve, coverage
 │   ├── diagnostics.py  Kalibr식 통계(mean/median/p95, std 요약)와 debug PNG 렌더러
 │   ├── stereo.py       fixed-intrinsic stereoCalibrate와 결과 직렬화
 │   ├── extrinsic.py    RANSAC PnP, LM refine, residual/quality
-│   └── projection.py   distortion-aware 단일 투영 수학과 frame gate
+│   ├── projection.py   distortion-aware 단일 투영 수학과 frame gate
+│   └── image_quality.py gray 변환과 blur 지표
 ├── charuco/          필수 board config, detector, capture gate/pose quality
+├── checkerboard/     square-count config, metric board, SB detector
 ├── extrinsic/
 │   ├── session.py        sample 원자성, frame/size/time gate, undo/remove
 │   ├── solver_service.py 품질 threshold와 in-memory prepare
 │   ├── capture_ros.py    selected camera+cloud approximate sync
 │   ├── image_picker.py   이미지 picker 모듈
 │   └── cli.py            현재 전체 interactive orchestration
-├── focus/            metrics/normalizer/scorer + threaded latest-frame pipeline
 ├── pointcloud/       organized PointCloud2 decoder와 filter
-├── ros/              decode/QoS/subscriber/publisher adapters
+├── ros/              decode/QoS/subscriber/publisher + latest-frame worker
 ├── storage/
-│   ├── calibration_paths.py  XDG root와 latest/legacy path 해석
+│   ├── calibration_paths.py  package calib_data와 latest/legacy path 해석
 │   ├── yaml_io.py            atomic YAML I/O
 │   ├── artifacts.py          run publication, checksum, latest pointer
 │   └── status.py             calib_home 상태/추천 판정
@@ -49,23 +50,25 @@ the_calibrator/
 
 ### 3.1 root 결정
 
-`config.loader.load_config_set()`가 외부 데이터 root를 한 번 결정해 `sensors.storage.root_dir`를 절대경로로 정규화합니다.
+`config.loader.load_config_set()`가 데이터 root를 한 번 결정해
+`sensors.storage.root_dir`를 절대경로로 정규화합니다.
 
 ```text
 --calib-dir
  → THE_CALIBRATOR_DATA_DIR
- → sensors.yaml storage.root_dir (절대경로만 허용)
- → $XDG_DATA_HOME/the_calibrator
- → ~/.local/share/the_calibrator
+ → sensors.yaml storage.root_dir (상대경로는 source package 기준)
+ → <source-package>/calib_data
 ```
 
-소스 패키지의 `calib_data/`는 `legacy_root_dir`로만 기록됩니다. 새 산출물은 설치 코드 경로에 쓰지 않습니다.
+기본 새 산출물은 소스 패키지의 `calib_data/runs/`와 `calib_data/latest/`에
+기록됩니다. 기존 flat `calib_data/*.yaml`은 같은 위치에서 legacy fallback으로
+계속 읽습니다. CLI/환경변수 override는 절대경로만 허용합니다.
 
 ### 3.2 immutable intrinsic/extrinsic run
 
 ```text
 root/
-├── runs/<run_id>/
+├── runs/<사용자가 정한 폴더>/
 │   ├── intrinsic.yaml
 │   ├── correspondences.yaml  # extrinsic run만
 │   ├── extrinsic.yaml        # extrinsic run만
@@ -86,7 +89,12 @@ boundary validation
  → accepted일 때만 atomic latest pointer 갱신
 ```
 
-latest pointer는 run ID, manifest 상대경로, manifest checksum을 갖습니다. consumer는 pointer → manifest → artifact checksum 순으로 검증합니다. rejected/candidate run도 보존하지만 latest를 바꾸지 않습니다.
+latest pointer는 run ID, 게시 당시 manifest 상대경로, manifest checksum을 갖습니다.
+consumer는 상대경로를 식별자로 사용하지 않고 `runs/**/manifest.yaml`을 재귀 검색해
+manifest의 `run_id`가 pointer와 같은 실행을 찾은 뒤 checksum과 artifact를
+검증합니다. 따라서 폴더 이름이나 깊이가 바뀌어도 연결이 유지됩니다. 같은
+`run_id`가 둘 이상이면 모호한 결과로 거부합니다. rejected/candidate run도
+보존하지만 latest를 바꾸지 않습니다.
 
 Intrinsic은 `GOOD`/`USABLE` RMS와 coverage readiness를 모두 만족해야 accepted입니다. Extrinsic은 수치 gate를 통과한 뒤 review 창에서 운영자가 `a`를 눌러야 accepted입니다.
 
@@ -94,40 +102,37 @@ Stereo는 현재 이 저장 모델 밖에 있으며 `stereo_extrinsic_<timestamp
 
 ## 4. 데이터 흐름
 
-### 4.1 Focus
+### 4.1 Intrinsic
 
 ```text
-left/right ROS image topic
- → camera별 newest decoded frame 1개만 보관
- → display consumer
- → LatestFrameAnalyzer (pending frame 교체, 오래된 분석 폐기)
- → crop/resize (기본 0.5)
- → spatial metrics 매 분석 + FFT 기본 3Hz + ChArUco 기본 8Hz
- → rolling normalization/weighted score
- → source 좌표로 detection remap
- → display FPS와 analysis FPS 별도 표시
-```
-
-ROS callback은 전용 executor thread에서 depth 1 QoS로 newest frame만 decode하고, 표시 thread는 focus 계산을 직접 수행하지 않습니다. `roi_mode`는 `full_image`, `center`, 직전 detection을 따라가는 `charuco`를 지원합니다.
-
-### 4.2 Intrinsic
-
-```text
-selected ROS BGR frame
- → CharucoDetector
- → capture boundary gate
+selected ROS image topic (depth 1)
+ → receiver thread가 newest decoded frame 1개만 교체
+ → display thread가 최신 프레임을 30 Hz로 표시
+ ├─ preview worker: pending frame 교체 → 0.5 resize → 최대 30 Hz FAST detection
+ │                  → 같은 source sequence의 본 화면에 내부 코너 overlay
+ └─ space/c: 화면에 보이던 원본 프레임 복사
+    → worker와 분리된 CheckerboardDetector | CharucoDetector로 고정밀 detection
+      (checkerboard는 EXHAUSTIVE|ACCURACY)
+    → capture boundary gate
     (corner count/ID/collinearity/bounds/blur/novelty/fixed size)
  → accepted corners/ids/frame/pose를 session memory에 추가
+ → 선택 프레임을 0.6초 표시한 뒤 newest live frame으로 복귀
  → live 8x6 coverage + tilt/distance HUD
- → calibrateCameraCharucoExtended 또는 calibrateCameraExtended
+ → calibrateCameraExtended (checkerboard) |
+   calibrateCameraCharucoExtended/Extended (ChArUco)
  → per-view error 기반 최악 뷰 최대 1개 제거 후 re-solve
  → RMS label + coverage로 accepted/rejected
  → immutable run publish + undistort preview
 ```
 
+Preview result는 분석한 원본 frame과 같은 sequence에 묶입니다. 한 프레임보다
+지연되면 overlay 대신 newest raw frame을 표시하므로 오래된 좌표를 최신 영상 위에
+그리지 않습니다. Preview detection은 캡처 판정에 사용하지 않고, 원본 고정밀
+detection은 운영자 입력 때만 실행합니다.
+
 표준편차와 per-view error를 지원하지 않는 OpenCV 경로에서는 가능한 API로 fallback합니다. 원본 캡처 저장은 config 옵션입니다.
 
-### 4.3 Stereo
+### 4.2 Stereo
 
 ```text
 accepted left intrinsic + accepted right intrinsic
@@ -141,7 +146,7 @@ accepted left intrinsic + accepted right intrinsic
 
 입력 양쪽 intrinsic 해상도는 같아야 하며 live frame은 config optical frame과 일치해야 합니다.
 
-### 4.4 Extrinsic
+### 4.3 Extrinsic
 
 ```text
 accepted latest intrinsic
@@ -163,7 +168,7 @@ ROS capture는 선택 카메라와 cloud만 동기화하며, 실제 양쪽 heade
 
 Cloud picker는 reflectivity 우선, 없으면 intensity로 컬러링합니다. ROI와 N-frame accumulation은 picker 진입 전에 적용됩니다.
 
-### 4.5 Projection verification
+### 4.4 Projection verification
 
 ```text
 accepted latest extrinsic pointer
@@ -180,25 +185,35 @@ accepted latest extrinsic pointer
 
 stale intrinsic, legacy artifact, image scaling은 모두 명시적 override가 없으면 거부됩니다. override 사용 시 overlay에 경고를 표시합니다.
 
-### 4.6 `calib_home`
+### 4.5 `calib_home`
 
-`storage.status`는 accepted pointer와 manifest를 읽어 환경, intrinsic, extrinsic, verification row를 만들고 첫 미충족 단계 하나를 추천합니다.
+현재 `storage.status`는 accepted pointer와 manifest를 읽어 환경과 중립
+`camera` intrinsic row를 만들고 `intrinsic_bringup.launch.py`를 추천합니다.
+HMI는 `/dev/videoN` index-0 capture node와 checkerboard/ChArUco 선택만 노출하며,
+인트린직은 실차 left/right 역할을 아직 배정하지 않은 `camera` 이름으로 저장합니다.
+별도 메뉴에서 기존 left/right accepted intrinsic을 사용하는 camera–LiDAR
+익스트린직 작업도 시작할 수 있습니다.
 
-- environment: Python runtime module
-- intrinsic: accepted run, RMS, view count
-- extrinsic: accepted run, mean/p95, bound intrinsic freshness
-- verification: best-effort `ros2 topic list` 결과를 보여 주지만 완료 기록은 저장하지 않음
+- 실행 환경: Python runtime module
+- camera 카메라 인트린직: accepted run, RMS, 유효 촬영 수
 
-대시보드가 읽는 quality/freshness 함수는 저장 consumer와 같은 `storage` 레이어를 사용합니다. 다만 stereo/focus 단계와 실제 육안 승인 기록은 아직 상태 모델에 없습니다.
+대시보드가 읽는 quality 함수는 저장 consumer와 같은 `storage`
+레이어를 사용합니다. 상태 추천은 중립 카메라 인트린직까지만 자동 판정하고,
+익스트린직은 사용자가 메뉴에서 카메라를 골라 실행합니다. stereo와 projection은
+직접 launch 경로에 남아 있습니다.
 
 ## 5. Config 책임
 
 | 파일 | 책임 |
 |---|---|
 | `sensors.yaml` | topic, optical/expected cloud frame, QoS, sync, storage root |
-| `calibration.yaml` | board, focus, intrinsic gate/quality/coverage, extrinsic RANSAC/quality, projection |
+| `calibration.yaml` | board, intrinsic gate/quality/coverage, extrinsic RANSAC/quality, projection |
 
-ChArUco 필수 키는 누락 시 실패합니다. 기본값으로 다른 보드를 조용히 만드는 경로는 없습니다. runtime override가 필요한 값은 launch에서 빈 문자열일 때 전달하지 않고 config 값을 유지합니다.
+Checkerboard와 ChArUco 필수 키는 누락 시 실패합니다. checkerboard의
+`squares_x/y`는 사각형 수이고 detector pattern은 각각 1을 뺀 내부 코너
+수입니다. 기본 9×10 squares, 0.07 m 설정은 8×9 internal corners가 됩니다.
+runtime override가 필요한 값은 launch에서 빈 문자열일 때 전달하지 않고 config
+값을 유지합니다.
 
 ## 6. 검증 경계와 남은 위험
 
@@ -216,8 +231,7 @@ ChArUco 필수 키는 누락 시 실패합니다. 기본값으로 다른 보드�
 남은 위험:
 
 - 새 경로의 실차 전체 실행과 정식 TF 승격은 아직 검증되지 않았습니다.
-- ROS camera driver를 먼저 실행해야 하며 focus 처리율은 실제 source topic에서 아직 측정하지 않았습니다.
+- `intrinsic_bringup`의 실제 장치 창/캡처/accepted 저장은 아직 실행 검증하지 않았습니다.
 - stereo는 immutable publication, quality/latest gate, 대시보드 신선도 체인이 없습니다.
-- focus 목표 FPS는 실제 장치에서 측정하지 않았습니다.
 - `extrinsic/cli.py`가 여전히 picker/UI orchestration을 크게 소유합니다.
 - pure-Python core와 ROS Humble package CI job은 분리돼 있으나 새 workflow의 원격 green 이력은 아직 확인하지 않았습니다.

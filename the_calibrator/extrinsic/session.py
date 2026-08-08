@@ -108,7 +108,9 @@ class ExtrinsicSession:
                 zip(image_points, cloud_points)
             )
         ]
-        sample_id = len(self.samples) + 1
+        sample_id = max(
+            (sample.sample_id for sample in self.samples), default=0
+        ) + 1
         self.correspondences.extend(new_items)
         self.samples.append(
             SampleMetadata(

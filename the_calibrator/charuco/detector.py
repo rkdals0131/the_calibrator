@@ -7,7 +7,7 @@ from dataclasses import dataclass
 import cv2
 import numpy as np
 
-from the_calibrator.focus.metrics import to_gray
+from the_calibrator.calibration.image_quality import to_gray
 
 
 @dataclass(frozen=True)

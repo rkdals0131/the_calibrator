@@ -1,0 +1,1 @@
+"""Plain checkerboard target support."""

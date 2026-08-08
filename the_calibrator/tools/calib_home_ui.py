@@ -24,6 +24,7 @@ from the_calibrator.calibration.diagnostics import (
 from the_calibrator.storage.artifacts import (
     bound_artifact,
     CalibrationRun,
+    discover_calibration_runs,
     intrinsic_is_current,
     load_latest_run,
 )
@@ -34,6 +35,12 @@ STAGE_ICON = {
     'OK': '✅',
     'STALE': '⚠️',
     'MISSING': '❌',
+}
+
+STATE_LABEL = {
+    'OK': '준비됨',
+    'STALE': '다시 필요',
+    'MISSING': '아직 없음',
 }
 
 QUALITY_ICON = {
@@ -55,16 +62,19 @@ class ActionSpec:
     command_display: str
     argv: tuple[str, ...]
     output_hint: str
+    needs_device: bool = False
+    needs_target: bool = False
     needs_camera: bool = False
-    allow_both_cameras: bool = False
 
 
 def action_catalog(
     calib_dir: str | None = None,
     sensors_config: str | None = None,
     calibration_config: str | None = None,
+    device: str = '/dev/video2',
+    target: str = 'checkerboard',
 ) -> tuple[ActionSpec, ...]:
-    """Return the ordered launchable menu entries."""
+    """Return the intrinsic and camera-LiDAR calibration actions."""
     launch_options = (
         ('sensors_config', sensors_config),
         ('calibration_config', calibration_config),
@@ -73,79 +83,55 @@ def action_catalog(
     suffix = ''.join(
         f' {name}:={value}' for name, value in launch_options if value
     )
-    focus_suffix = ''.join(
-        f' {flag} {value}'
-        for flag, value in (
-            ('--sensors-config', sensors_config),
-            ('--calibration-config', calibration_config),
-        )
-        if value
-    )
     return (
         ActionSpec(
             key='1',
-            label='Intrinsic 캘리브레이션 (OpenCV ChArUco)',
+            label='카메라 인트린직 측정',
             command_display=(
-                'ros2 launch the_calibrator intrinsic.launch.py '
-                f'camera:=<c>{suffix}'
+                'ros2 launch the_calibrator intrinsic_bringup.launch.py '
+                f'device:={device} target:={target}{suffix}'
             ),
-            argv=('ros2', 'launch', 'the_calibrator', 'intrinsic.launch.py'),
-            output_hint='runs/<run_id>/intrinsic.yaml + debug/*.png',
-            needs_camera=True,
+            argv=(
+                'ros2', 'launch', 'the_calibrator',
+                'intrinsic_bringup.launch.py',
+            ),
+            output_hint='카메라 내부 파라미터와 품질 그림을 저장합니다.',
+            needs_device=True,
+            needs_target=True,
         ),
         ActionSpec(
             key='2',
-            label='Extrinsic 캘리브레이션 (LiDAR-카메라)',
+            label='카메라-LiDAR 익스트린직 측정',
             command_display=(
                 'ros2 launch the_calibrator extrinsic.launch.py '
-                f'camera:=<c>{suffix}'
+                f'camera:=left{suffix}'
             ),
-            argv=('ros2', 'launch', 'the_calibrator', 'extrinsic.launch.py'),
-            output_hint='runs/<run_id>/extrinsic.yaml + debug/*.png',
+            argv=(
+                'ros2', 'launch', 'the_calibrator', 'extrinsic.launch.py',
+            ),
+            output_hint=(
+                '이미지 점과 LiDAR 점을 대응시켜 센서 간 변환을 저장합니다.'
+            ),
             needs_camera=True,
-        ),
-        ActionSpec(
-            key='3',
-            label='Stereo 캘리브레이션 (left+right 동기)',
-            command_display=(
-                f'ros2 launch the_calibrator stereo.launch.py{suffix}'
-            ),
-            argv=('ros2', 'launch', 'the_calibrator', 'stereo.launch.py'),
-            output_hint='stereo 결과 YAML',
-        ),
-        ActionSpec(
-            key='4',
-            label='Projection 검증 (LiDAR 오버레이)',
-            command_display=(
-                'ros2 launch the_calibrator debug.launch.py '
-                f'camera:=<c>{suffix}'
-            ),
-            argv=('ros2', 'launch', 'the_calibrator', 'debug.launch.py'),
-            output_hint='ROS 토픽 /the_calibrator/projection/<side>/image',
-            needs_camera=True,
-            allow_both_cameras=True,
-        ),
-        ActionSpec(
-            key='5',
-            label='라이브 포커스/FOV 체크 (ROS)',
-            command_display=(
-                f'ros2 run the_calibrator live_focus_fov{focus_suffix}'
-            ),
-            argv=('ros2', 'run', 'the_calibrator', 'live_focus_fov'),
-            output_hint='OpenCV 라이브 창 (좌/우 포커스 점수)',
         ),
     )
 
 
 def resolve_action(
     action: ActionSpec,
-    camera: str | None = None,
+    device: str | None = None,
+    target: str | None = None,
     calib_dir: str | None = None,
     sensors_config: str | None = None,
     calibration_config: str | None = None,
+    camera: str | None = None,
 ) -> tuple[str, ...]:
     """Return final argv without losing the dashboard's config context."""
     argv = list(action.argv)
+    if action.needs_device and device:
+        argv.append(f'device:={device}')
+    if action.needs_target and target:
+        argv.append(f'target:={target}')
     if action.needs_camera and camera:
         argv.append(f'camera:={camera}')
     return resolve_command(
@@ -193,47 +179,55 @@ def render_dashboard(
     clear: bool = True,
     next_command: str | None = None,
 ) -> None:
-    """Render the full-screen pipeline dashboard and menu."""
-    recommended_command = next_command or report.next_command
+    """Render a Korean status-first calibration dashboard."""
     if clear:
         console.clear(home=True)
-    console.print(
-        Panel.fit(
-            '🧭 the_calibrator 캘리브레이션 허브\n'
-            f'📌 추천 next action: {report.next_message}\n'
-            f'   $ {recommended_command}',
-            border_style='cyan',
-        )
+    first_problem = next(
+        (stage for stage in report.stages if stage.state != 'OK'),
+        None,
     )
+    current = (
+        f'{first_problem.name}: {first_problem.detail}'
+        if first_problem is not None
+        else '필요한 환경과 카메라 인트린직 결과가 준비되었습니다.'
+    )
+    console.print(Panel(
+        f'[bold]현재 상태[/bold]\n{current}\n\n'
+        f'[bold cyan]다음 행동[/bold cyan]\n{report.next_message}\n'
+        '[bold]Enter[/bold]를 누르면 바로 시작합니다.',
+        title='카메라·LiDAR 캘리브레이션',
+        border_style='cyan',
+    ))
 
     table = Table(box=box.SIMPLE_HEAVY)
     table.add_column('단계', style='bold')
-    table.add_column('판정', justify='center')
-    table.add_column('상세')
+    table.add_column('상태', justify='center')
+    table.add_column('무슨 뜻인가')
     for stage in report.stages:
         icon = STAGE_ICON.get(stage.state, '❓')
-        table.add_row(stage.name, f'{icon} {stage.state}', stage.detail)
+        state = STATE_LABEL.get(stage.state, stage.state)
+        table.add_row(stage.name, f'{icon} {state}', stage.detail)
     console.print(table)
 
-    path_table = Table(box=box.SIMPLE, title='📂 기준 경로')
+    path_table = Table(box=box.SIMPLE, title='📂 사용 중인 위치')
     path_table.add_column('항목', style='bold')
     path_table.add_column('경로')
-    path_table.add_row('calib root', str(calib_root))
-    path_table.add_row('config', str(config_dir))
+    path_table.add_row('결과 저장', str(calib_root))
+    path_table.add_row('설정 파일', str(config_dir))
     console.print(path_table)
 
-    action_table = Table(box=box.SIMPLE, title='🎛️ 메뉴')
+    action_table = Table(box=box.SIMPLE, title='🎛️ 무엇을 할까요?')
     action_table.add_column('키', style='bold cyan', justify='center')
-    action_table.add_column('동작')
-    action_table.add_column('명령/출력')
-    action_table.add_row('Enter', '추천 next action 실행', recommended_command)
+    action_table.add_column('작업')
+    action_table.add_column('설명')
+    action_table.add_row('Enter', '지금 필요한 작업 시작', report.next_message)
     for action in actions:
-        action_table.add_row(action.key, action.label, action.command_display)
-    action_table.add_row('V', '품질 리포트', '최신 run 통계/게이트 확인')
-    action_table.add_row('D', '디버그 이미지', 'debug/*.png 목록/열기')
-    action_table.add_row('H', 'Help', '경로 규칙 / 사용법 안내')
-    action_table.add_row('R', 'Refresh', '상태 다시 스캔')
-    action_table.add_row('Q', 'Quit', '종료')
+        action_table.add_row(action.key, action.label, action.output_hint)
+    action_table.add_row('V', '품질 자세히 보기', '오차·커버리지·합격 여부')
+    action_table.add_row('D', '결과 그림 보기', '커버리지·잔차·왜곡 보정 그림')
+    action_table.add_row('H', '도움말', '저장 위치와 조작법')
+    action_table.add_row('R', '상태 새로고침', '결과 폴더를 다시 읽습니다.')
+    action_table.add_row('Q', '종료', '캘리브레이션 화면을 닫습니다.')
     console.print(action_table)
 
 
@@ -246,16 +240,15 @@ def render_help(
     """Render storage-precedence and usage help."""
     console.print(
         Panel(
-            '❓ 저장 경로 우선순위: --calib-dir > THE_CALIBRATOR_DATA_DIR > '
-            'sensors.yaml storage.root_dir > ~/.local/share/the_calibrator\n'
-            f'- 현재 calib root: {calib_root}\n'
-            f'- config: {config_dir} (sensors.yaml, calibration.yaml)\n'
-            '- 모든 결과는 runs/<run_id>/ 불변 아카이브로 저장되고, accepted '
-            '결과만 latest/ 포인터를 갱신합니다.\n'
-            '- 캘리브레이션 직후 디버그 이미지는 runs/<run_id>/debug/ 에 '
-            '생성됩니다 (D 메뉴).\n'
-            '- 자세한 절차는 패키지 README.md 참고.',
-            title='Help',
+            '1. 인트린직은 카메라 영상에서 보드를 여러 위치와 각도로 찍습니다.\n'
+            '2. 익스트린직은 같은 물체의 이미지 점과 LiDAR 점을 같은 순서로 '
+            '선택합니다.\n'
+            '3. V에서 수치 품질을 보고 D에서 결과 그림을 확인합니다.\n\n'
+            f'결과 저장 위치: {calib_root}\n'
+            f'설정 파일 위치: {config_dir}\n'
+            'runs 아래 폴더 이름은 바꿔도 됩니다. 프로그램은 각 '
+            'manifest.yaml의 run_id를 읽어 결과를 찾습니다.',
+            title='도움말',
             border_style='cyan',
         )
     )
@@ -273,22 +266,27 @@ def quality_summary(
     (CalibrationRun) and ``data`` (parsed artifact YAML).
     """
     summary: dict[tuple[str, str], dict[str, Any] | None] = {}
-    for camera in ('left', 'right'):
-        for kind in ('intrinsic', 'extrinsic'):
-            try:
-                run = load_latest_run(root, camera, kind)
-                artifact = bound_artifact(
-                    run, f'{kind}_artifact', f'{kind}_sha256'
-                )
-                entry: dict[str, Any] | None = {
-                    'run': run,
-                    'data': read_yaml(artifact),
-                }
-            except FileNotFoundError:
-                entry = None
-            except (KeyError, ValueError) as exc:
-                entry = {'error': str(exc)}
-            summary[(camera, kind)] = entry
+    for camera, kind in (
+        ('camera', 'intrinsic'),
+        ('left', 'intrinsic'),
+        ('right', 'intrinsic'),
+        ('left', 'extrinsic'),
+        ('right', 'extrinsic'),
+    ):
+        try:
+            run = load_latest_run(root, camera, kind)
+            artifact = bound_artifact(
+                run, f'{kind}_artifact', f'{kind}_sha256'
+            )
+            entry: dict[str, Any] | None = {
+                'run': run,
+                'data': read_yaml(artifact),
+            }
+        except FileNotFoundError:
+            entry = None
+        except (KeyError, ValueError) as exc:
+            entry = {'error': str(exc)}
+        summary[(camera, kind)] = entry
     return summary
 
 
@@ -301,12 +299,12 @@ def _intrinsic_stats_rows(data: dict[str, Any]) -> list[tuple[str, str]]:
     rows: list[tuple[str, str]] = []
     if stats:
         rows.append((
-            'reprojection mean/median/p95',
+            '재투영 오차 평균 / 중앙값 / p95',
             f'{float(stats["mean_px"]):.3f} / '
             f'{float(stats["median_px"]):.3f} / '
             f'{float(stats["p95_px"]):.3f} px',
         ))
-        rows.append(('max view error', f'{float(stats["max_px"]):.3f} px'))
+        rows.append(('가장 나쁜 촬영 오차', f'{float(stats["max_px"]):.3f} px'))
     return rows
 
 
@@ -338,7 +336,7 @@ def _coverage_row(data: dict[str, Any]) -> list[tuple[str, str]]:
         return []
     counts = [value for row in heatmap['counts'] for value in row]
     filled = sum(1 for value in counts if value) / max(len(counts), 1)
-    return [('corner coverage', f'{filled * 100.0:.0f}% cells filled')]
+    return [('화면 영역 커버리지', f'{filled * 100.0:.0f}% 채움')]
 
 
 def _render_intrinsic_quality(
@@ -347,9 +345,9 @@ def _render_intrinsic_quality(
     entry: dict[str, Any] | None,
 ) -> None:
     """Render the intrinsic quality table for one camera."""
-    title = f'📷 {camera} intrinsic'
+    title = f'📷 {camera} 카메라 인트린직'
     if entry is None:
-        console.print(Panel('accepted run 없음', title=title,
+        console.print(Panel('승인된 결과가 없습니다.', title=title,
                             border_style='yellow'))
         return
     if 'error' in entry:
@@ -363,18 +361,18 @@ def _render_intrinsic_quality(
     table = Table(box=box.SIMPLE_HEAVY, title=title)
     table.add_column('항목', style='bold')
     table.add_column('값')
-    table.add_row('run', str(run.manifest.get('run_id', '?')))
-    table.add_row('date', str(data.get('calibration_date', '?')))
+    table.add_row('실행 ID', str(run.manifest.get('run_id', '?')))
+    table.add_row('측정 날짜', str(data.get('calibration_date', '?')))
     table.add_row(
         'RMS',
         f'{float(data.get("calibration_rms_px", 0.0)):.4f} px '
         f'{icon} {label}',
     )
-    table.add_row('views', str(data.get('valid_image_count', '?')))
+    table.add_row('사용한 촬영 수', str(data.get('valid_image_count', '?')))
     removed = data.get('outlier_removed_capture_indices') or []
     if removed:
         table.add_row(
-            'outliers removed',
+            '제외한 촬영 번호',
             ', '.join(str(index) for index in removed),
         )
     for name, value in _intrinsic_stats_rows(data):
@@ -392,11 +390,11 @@ def _extrinsic_gate_rows(
 ) -> list[tuple[str, str]]:
     """Build measured-vs-gate rows with pass/fail icons."""
     gates = (
-        ('mean error', 'mean_error_px', 'max_mean_error_px', 5.0, False),
-        ('p95 error', 'p95_error_px', 'max_p95_error_px', 8.0, False),
-        ('inlier ratio', 'inlier_ratio', 'min_inlier_ratio', 0.7, True),
+        ('평균 오차', 'mean_error_px', 'max_mean_error_px', 5.0, False),
+        ('p95 오차', 'p95_error_px', 'max_p95_error_px', 8.0, False),
+        ('인라이어 비율', 'inlier_ratio', 'min_inlier_ratio', 0.7, True),
         (
-            'positive depth',
+            '카메라 앞쪽 점 비율',
             'positive_depth_ratio',
             'min_positive_depth_ratio',
             1.0,
@@ -422,9 +420,9 @@ def _render_extrinsic_quality(
     root: Path,
 ) -> None:
     """Render the extrinsic quality table for one camera."""
-    title = f'📡 {camera} extrinsic'
+    title = f'📡 {camera} 카메라-LiDAR 익스트린직'
     if entry is None:
-        console.print(Panel('accepted run 없음', title=title,
+        console.print(Panel('승인된 결과가 없습니다.', title=title,
                             border_style='yellow'))
         return
     if 'error' in entry:
@@ -438,11 +436,11 @@ def _render_extrinsic_quality(
     table = Table(box=box.SIMPLE_HEAVY, title=title)
     table.add_column('항목', style='bold')
     table.add_column('값')
-    table.add_row('run', str(run.manifest.get('run_id', '?')))
+    table.add_row('실행 ID', str(run.manifest.get('run_id', '?')))
     table.add_row(
-        'correspondences',
-        f'{data.get("correspondence_count", "?")} '
-        f'(inliers {quality.get("inlier_count", "?")})',
+        '대응점 수',
+        f'{data.get("correspondence_count", "?")}개 '
+        f'(인라이어 {quality.get("inlier_count", "?")}개)',
     )
     for name, value in _extrinsic_gate_rows(quality, thresholds):
         table.add_row(name, value)
@@ -453,8 +451,8 @@ def _render_extrinsic_quality(
     except (FileNotFoundError, KeyError, ValueError):
         fresh = False
     fresh_icon = GATE_PASS if fresh else GATE_FAIL
-    table.add_row('intrinsic 최신성', f'{fresh_icon} '
-                  + ('accepted latest와 일치' if fresh else '재캘리 필요'))
+    table.add_row('인트린직 연결 상태', f'{fresh_icon} '
+                  + ('현재 승인 결과와 일치' if fresh else '인트린직 재측정 필요'))
     console.print(table)
 
 
@@ -464,17 +462,27 @@ def render_quality_report(
     calibration: dict[str, Any],
     root: Path,
 ) -> None:
-    """Render Kalibr-style quality tables for every camera and kind."""
-    console.print(Panel.fit('🎯 캘리브레이션 품질 리포트',
+    """Render readable quality tables for available camera results."""
+    console.print(Panel.fit('🎯 캘리브레이션 품질',
                             border_style='cyan'))
+    rendered = False
+    for camera in ('camera', 'left', 'right'):
+        entry = summary.get((camera, 'intrinsic'))
+        if entry is not None:
+            _render_intrinsic_quality(console, camera, entry)
+            rendered = True
     for camera in ('left', 'right'):
-        _render_intrinsic_quality(
-            console, camera, summary.get((camera, 'intrinsic'))
-        )
-        _render_extrinsic_quality(
-            console, camera, summary.get((camera, 'extrinsic')),
-            calibration, root,
-        )
+        entry = summary.get((camera, 'extrinsic'))
+        if entry is not None:
+            _render_extrinsic_quality(
+                console, camera, entry, calibration, root
+            )
+            rendered = True
+    if not rendered:
+        console.print(Panel(
+            '아직 승인된 인트린직 또는 익스트린직 결과가 없습니다.',
+            border_style='yellow',
+        ))
 
 
 def latest_debug_images(
@@ -487,24 +495,18 @@ def latest_debug_images(
     Rejected runs are included on purpose: the operator usually wants to
     inspect the debug images of the run that just failed.
     """
-    runs_root = Path(root) / 'runs'
-    if not runs_root.is_dir():
-        return []
     entries: list[tuple[str, Path]] = []
     seen: set[tuple[str, str]] = set()
-    run_dirs = sorted(
-        (path for path in runs_root.iterdir() if path.is_dir()),
-        key=lambda path: path.name,
+    runs = sorted(
+        discover_calibration_runs(root),
+        key=lambda run: str(run.manifest.get('run_id', '')),
         reverse=True,
     )
-    for run_dir in run_dirs:
-        debug_dir = run_dir / 'debug'
+    for run in runs:
+        debug_dir = run.directory / 'debug'
         if not debug_dir.is_dir():
             continue
-        try:
-            manifest = read_yaml(run_dir / 'manifest.yaml')
-        except Exception:
-            manifest = {}
+        manifest = run.manifest
         camera = str(manifest.get('camera', '?'))
         kind = str(manifest.get('kind', '?'))
         status = str(manifest.get('status', '?'))
@@ -514,7 +516,8 @@ def latest_debug_images(
         seen.add(group)
         for image in sorted(debug_dir.glob('*.png')):
             entries.append((
-                f'{camera} {kind} ({status}) {run_dir.name}: {image.name}',
+                f'{camera} {kind} ({status}) '
+                f'{manifest.get("run_id", "?")}: {image.name}',
                 image,
             ))
         if len(seen) >= max_groups:
@@ -588,6 +591,94 @@ def pause(
 ) -> None:
     """Block until the operator presses Enter."""
     reader(console, prompt)
+
+
+def capture_devices(
+    dev_root: Path = Path('/dev'),
+    sys_root: Path = Path('/sys/class/video4linux'),
+) -> tuple[tuple[str, str], ...]:
+    """List V4L2 video-index0 nodes and their kernel-reported names."""
+    entries = []
+    for path in sorted(
+        dev_root.glob('video*'),
+        key=lambda item: (
+            int(item.name[5:]) if item.name[5:].isdigit() else 10**9
+        ),
+    ):
+        index_path = sys_root / path.name / 'index'
+        if index_path.is_file():
+            try:
+                if index_path.read_text(encoding='utf-8').strip() != '0':
+                    continue
+            except OSError:
+                continue
+        name_path = sys_root / path.name / 'name'
+        try:
+            name = name_path.read_text(encoding='utf-8').strip()
+        except OSError:
+            name = 'V4L2 camera'
+        entries.append((str(path), name))
+    return tuple(entries)
+
+
+def prompt_device(
+    console: Console,
+    default: str = '/dev/video2',
+    reader: Callable[[Console, str], str | None] = ascii_input,
+) -> str | None:
+    """Choose a capture-capable V4L2 port without assigning vehicle side."""
+    devices = list(capture_devices())
+    if default and all(path != default for path, _name in devices):
+        devices.append((default, 'configured default'))
+    if not devices:
+        console.print('[yellow]capture 가능한 /dev/videoN 장치가 없습니다.[/yellow]')
+        return None
+    for index, (path, name) in enumerate(devices, start=1):
+        marker = ' (default)' if path == default else ''
+        console.print(f'  {index}. {path}  {name}{marker}')
+    raw = reader(console, f'카메라 포트 (Enter={default}, q=취소) > ')
+    if raw is None:
+        return None
+    choice = raw.strip().lower()
+    if choice == '':
+        return default
+    if choice == 'q':
+        return None
+    if choice.isdigit() and 1 <= int(choice) <= len(devices):
+        return devices[int(choice) - 1][0]
+    if any(path == raw.strip() for path, _name in devices):
+        return raw.strip()
+    console.print('[yellow]목록의 번호 또는 장치 경로를 입력하세요.[/yellow]')
+    return None
+
+
+def prompt_target(
+    console: Console,
+    default: str = 'checkerboard',
+    reader: Callable[[Console, str], str | None] = ascii_input,
+) -> str | None:
+    """Choose the calibration target without changing its physical config."""
+    raw = reader(
+        console,
+        f'타깃 (1=checkerboard 2=charuco, Enter={default}, q=취소) > ',
+    )
+    if raw is None:
+        return None
+    choice = raw.strip().lower()
+    if choice == '':
+        return default
+    if choice == 'q':
+        return None
+    mapping = {
+        '1': 'checkerboard',
+        '2': 'charuco',
+        'checkerboard': 'checkerboard',
+        'charuco': 'charuco',
+    }
+    if choice in mapping:
+        return mapping[choice]
+    console.print('[yellow]checkerboard 또는 charuco를 선택하세요.[/yellow]')
+    return None
 
 
 def prompt_camera(

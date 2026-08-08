@@ -1,4 +1,4 @@
-"""ChArUco based intrinsic calibration helpers."""
+"""Planar-target intrinsic calibration helpers."""
 
 from __future__ import annotations
 
@@ -184,11 +184,37 @@ def calibrate_charuco_pinhole(
     quality_labels: dict[str, Any],
     outlier_rejection: dict[str, Any] | None = None,
 ) -> IntrinsicResult:
-    """Run calibration, then remove at most one supported outlier view."""
-    if not all_charuco_corners:
-        raise ValueError('No ChArUco observations captured')
+    """Run ChArUco calibration with the richest available OpenCV API."""
+    return calibrate_pinhole(
+        all_charuco_corners,
+        all_charuco_ids,
+        board,
+        image_size,
+        quality_labels,
+        outlier_rejection,
+        prefer_charuco_api=True,
+    )
+
+
+def calibrate_pinhole(
+    all_corners: list[np.ndarray],
+    all_ids: list[np.ndarray],
+    board: object,
+    image_size: tuple[int, int],
+    quality_labels: dict[str, Any],
+    outlier_rejection: dict[str, Any] | None = None,
+    *,
+    prefer_charuco_api: bool = False,
+) -> IntrinsicResult:
+    """Calibrate a planar target and remove at most one supported outlier."""
+    if not all_corners:
+        raise ValueError('No calibration-target observations captured')
     first = _calibrate_once(
-        all_charuco_corners, all_charuco_ids, board, image_size
+        all_corners,
+        all_ids,
+        board,
+        image_size,
+        prefer_charuco_api=prefer_charuco_api,
     )
     final = first
     removed: tuple[int, ...] = ()
@@ -198,21 +224,22 @@ def calibrate_charuco_pinhole(
         minimum = int(settings.get('min_remaining_views', 6))
         if removable is not None and len(first.input_indices) - 1 >= minimum:
             kept = [
-                index for index in range(len(all_charuco_corners))
+                index for index in range(len(all_corners))
                 if index != removable
             ]
             final = _calibrate_once(
-                [all_charuco_corners[index] for index in kept],
-                [all_charuco_ids[index] for index in kept],
+                [all_corners[index] for index in kept],
+                [all_ids[index] for index in kept],
                 board,
                 image_size,
                 input_indices=kept,
+                prefer_charuco_api=prefer_charuco_api,
             )
             removed = (removable,)
 
     aligned_errors = []
     if final.per_view_errors:
-        aligned_errors = [float('nan')] * len(all_charuco_corners)
+        aligned_errors = [float('nan')] * len(all_corners)
         for index, error in zip(final.input_indices, final.per_view_errors):
             aligned_errors[index] = error
         for index, error in zip(first.input_indices, first.per_view_errors):
@@ -263,12 +290,18 @@ def _calibrate_once(
     board: object,
     image_size: tuple[int, int],
     input_indices: list[int] | None = None,
+    *,
+    prefer_charuco_api: bool = False,
 ) -> _CalibrationPass:
     """Run the richest calibration API supported by the installed OpenCV."""
     source_indices = list(range(len(all_charuco_corners)))
     if input_indices is not None:
         source_indices = list(input_indices)
-    extended = getattr(cv2.aruco, 'calibrateCameraCharucoExtended', None)
+    extended = (
+        getattr(cv2.aruco, 'calibrateCameraCharucoExtended', None)
+        if prefer_charuco_api
+        else None
+    )
     if extended is not None:
         outputs = extended(
             charucoCorners=all_charuco_corners,
@@ -294,7 +327,11 @@ def _calibrate_once(
         )
         return _extended_pass(outputs, valid_indices)
 
-    aruco_calibrate = getattr(cv2.aruco, 'calibrateCameraCharuco', None)
+    aruco_calibrate = (
+        getattr(cv2.aruco, 'calibrateCameraCharuco', None)
+        if prefer_charuco_api
+        else None
+    )
     if aruco_calibrate is not None and len(valid_positions) == len(source_indices):
         rms, matrix, distortion, _rvecs, _tvecs = aruco_calibrate(
             charucoCorners=all_charuco_corners,
@@ -364,7 +401,7 @@ def _charuco_views(
         image_points.append(image[valid].reshape(-1, 1, 2))
         valid_positions.append(position)
     if not object_points:
-        raise ValueError('No valid ChArUco corner ids captured')
+        raise ValueError('No valid calibration-target corner ids captured')
     return object_points, image_points, valid_positions
 
 

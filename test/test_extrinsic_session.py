@@ -110,3 +110,33 @@ def test_session_preserves_sample_identity_and_group_undo():
     assert session.samples[1].correspondence_ids == (3,)
     assert session.undo_last_sample() == 1
     assert [item.id for item in session.correspondences] == [1, 2]
+
+
+def test_sample_ids_stay_unique_after_a_sample_is_emptied():
+    """Removing every point of one sample never recycles its sample_id."""
+    session = _session()
+    for index in range(3):
+        session.append_sample(
+            image_points=[(float(index), 2.0)],
+            cloud_points=[(float(index), 5.0, 6.0)],
+            image_size=(1600, 1200),
+            image_frame='left_cam_optical_frame',
+            cloud_frame='os_lidar',
+            image_stamp_sec=10.0 + index,
+            cloud_stamp_sec=10.0 + index,
+        )
+    assert [sample.sample_id for sample in session.samples] == [1, 2, 3]
+    assert session.remove_correspondence(2)
+    assert [sample.sample_id for sample in session.samples] == [1, 3]
+    session.append_sample(
+        image_points=[(9.0, 9.0)],
+        cloud_points=[(9.0, 9.0, 9.0)],
+        image_size=(1600, 1200),
+        image_frame='left_cam_optical_frame',
+        cloud_frame='os_lidar',
+        image_stamp_sec=20.0,
+        cloud_stamp_sec=20.0,
+    )
+    ids = [sample.sample_id for sample in session.samples]
+    assert ids == [1, 3, 4]
+    assert len(set(ids)) == len(ids)

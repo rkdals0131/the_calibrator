@@ -12,6 +12,7 @@ import tempfile
 from typing import Any
 
 from the_calibrator.storage.yaml_io import read_yaml, write_yaml
+from yaml import YAMLError
 
 
 @dataclass(frozen=True)
@@ -21,6 +22,40 @@ class CalibrationRun:
     directory: Path
     manifest_path: Path
     manifest: dict[str, Any]
+
+
+def discover_calibration_runs(root: str | Path) -> tuple[CalibrationRun, ...]:
+    """Read run manifests recursively without deriving identity from folders."""
+    runs_root = Path(root) / 'runs'
+    if not runs_root.is_dir():
+        return ()
+    discovered = []
+    for manifest_path in runs_root.rglob('manifest.yaml'):
+        try:
+            manifest = read_yaml(manifest_path)
+        except (OSError, ValueError, YAMLError):
+            continue
+        if not isinstance(manifest, dict) or not manifest.get('run_id'):
+            continue
+        discovered.append(
+            CalibrationRun(manifest_path.parent, manifest_path, manifest)
+        )
+    return tuple(sorted(
+        discovered,
+        key=lambda run: (
+            str(run.manifest.get('run_id', '')),
+            str(run.manifest_path),
+        ),
+    ))
+
+
+def _ensure_unique_run_id(root: Path, run_id: str) -> None:
+    """Reject publication when the manifest identity already exists."""
+    if any(
+        str(run.manifest.get('run_id')) == run_id
+        for run in discover_calibration_runs(root)
+    ):
+        raise FileExistsError(f'Calibration run ID already exists: {run_id}')
 
 
 def sha256_file(path: str | Path) -> str:
@@ -84,6 +119,7 @@ def publish_extrinsic_run(
     latest_root = data_root / 'latest'
     runs_root.mkdir(parents=True, exist_ok=True)
     run_id = run_id or new_run_id(camera)
+    _ensure_unique_run_id(data_root, run_id)
     final_directory = runs_root / run_id
     if final_directory.exists():
         raise FileExistsError(f'Calibration run already exists: {run_id}')
@@ -161,6 +197,7 @@ def publish_intrinsic_run(
     latest_root = data_root / 'latest'
     runs_root.mkdir(parents=True, exist_ok=True)
     run_id = run_id or new_run_id(camera)
+    _ensure_unique_run_id(data_root, run_id)
     final_directory = runs_root / run_id
     if final_directory.exists():
         raise FileExistsError(f'Calibration run already exists: {run_id}')
@@ -210,19 +247,32 @@ def publish_intrinsic_run(
 
 
 def load_latest_run(root: str | Path, camera: str, kind: str) -> CalibrationRun:
-    """Resolve and verify an accepted latest-run pointer."""
+    """Resolve an accepted pointer by manifest run ID, independent of folder."""
     pointer_path = Path(root) / 'latest' / f'{camera}_{kind}.yaml'
     pointer = read_yaml(pointer_path)
-    manifest_path = (pointer_path.parent / str(pointer['manifest'])).resolve()
+    run_id = str(pointer['run_id'])
+    matches = [
+        run for run in discover_calibration_runs(root)
+        if str(run.manifest.get('run_id')) == run_id
+    ]
+    if not matches:
+        raise ValueError(
+            f'Latest {kind} run ID not found under runs/: {run_id}'
+        )
+    if len(matches) > 1:
+        paths = ', '.join(str(run.manifest_path) for run in matches)
+        raise ValueError(f'Duplicate calibration run ID {run_id}: {paths}')
+    run = matches[0]
+    manifest_path = run.manifest_path
     expected = str(pointer.get('manifest_sha256', ''))
     if not expected or sha256_file(manifest_path) != expected:
         raise ValueError(f'Latest {kind} manifest checksum mismatch: {manifest_path}')
-    manifest = read_yaml(manifest_path)
+    manifest = run.manifest
     if manifest.get('status') != 'accepted':
         raise ValueError(f'Latest {kind} run is not accepted: {manifest_path}')
     if manifest.get('camera') != camera or manifest.get('kind') != kind:
         raise ValueError(f'Latest {kind} pointer targets the wrong run: {manifest_path}')
-    return CalibrationRun(manifest_path.parent, manifest_path, manifest)
+    return run
 
 
 def bound_artifact(run: CalibrationRun, key: str, checksum_key: str) -> Path:

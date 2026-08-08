@@ -18,7 +18,7 @@ STALE = 'STALE'
 MISSING = 'MISSING'
 
 ENVIRONMENT_COMMAND = 'ros2 doctor --report'
-VERIFICATION_COMMAND = 'ros2 launch the_calibrator debug.launch.py camera:=left'
+DEFAULT_DEVICE = '/dev/video2'
 
 
 @dataclass(frozen=True)
@@ -41,12 +41,12 @@ class PipelineReport:
 
 def _environment_status(_sensors: dict[str, Any]) -> StageStatus:
     """Check runtime dependencies used by the calibration tools."""
-    modules = ('cv2', 'numpy', 'yaml', 'rclpy', 'open3d')
+    modules = ('cv2', 'numpy', 'yaml', 'rclpy')
     missing_modules = [name for name in modules if importlib.util.find_spec(name) is None]
     failures = [f'python: {", ".join(missing_modules)}'] if missing_modules else []
     if failures:
-        return StageStatus('environment', MISSING, '; '.join(failures))
-    return StageStatus('environment', OK, 'runtime dependencies available')
+        return StageStatus('실행 환경', MISSING, '; '.join(failures))
+    return StageStatus('실행 환경', OK, '필요한 프로그램이 준비됨')
 
 
 def _intrinsic_status(
@@ -62,10 +62,15 @@ def _intrinsic_status(
         legacy = sorted(root.glob(f'{camera}_intrinsic_*.yaml'))
         if legacy_root is not None:
             legacy.extend(legacy_root.glob(f'{camera}_intrinsic_*.yaml'))
-        detail = 'legacy flat artifact has no accepted run' if legacy else 'no accepted run'
-        return StageStatus(f'intrinsic {camera}', STALE if legacy else MISSING, detail)
+        detail = (
+            '기존 단일 파일은 있지만 승인된 실행 결과가 없음'
+            if legacy else '승인된 결과가 아직 없음'
+        )
+        return StageStatus(
+            f'{camera} 카메라 인트린직', STALE if legacy else MISSING, detail
+        )
     except (KeyError, ValueError) as exc:
-        return StageStatus(f'intrinsic {camera}', STALE, str(exc))
+        return StageStatus(f'{camera} 카메라 인트린직', STALE, str(exc))
     quality = run.manifest.get('quality', {})
     config = calibration.get('intrinsic', {})
     usable = float(config.get('quality_labels', {}).get('usable_rms_px', 1.0))
@@ -76,10 +81,13 @@ def _intrinsic_status(
     if rms > usable:
         reasons.append(f'RMS {rms:.3f}px > {usable:.3f}px')
     if views < minimum:
-        reasons.append(f'views {views} < {minimum}')
+        reasons.append(f'유효 촬영 {views}장 < {minimum}장')
     state = STALE if reasons else OK
-    detail = '; '.join(reasons) if reasons else f'RMS {rms:.3f}px, {views} views'
-    return StageStatus(f'intrinsic {camera}', state, detail)
+    detail = (
+        '; '.join(reasons)
+        if reasons else f'RMS {rms:.3f}px / 유효 촬영 {views}장'
+    )
+    return StageStatus(f'{camera} 카메라 인트린직', state, detail)
 
 
 def _extrinsic_status(
@@ -95,10 +103,19 @@ def _extrinsic_status(
         legacy = sorted(root.glob(f'{camera}_extrinsic_*.yaml'))
         if legacy_root is not None:
             legacy.extend(legacy_root.glob(f'{camera}_extrinsic_*.yaml'))
-        detail = 'legacy flat artifact has no accepted run' if legacy else 'no accepted run'
-        return StageStatus(f'extrinsic {camera}', STALE if legacy else MISSING, detail)
+        detail = (
+            '기존 단일 파일은 있지만 승인된 실행 결과가 없음'
+            if legacy else '승인된 결과가 아직 없음'
+        )
+        return StageStatus(
+            f'{camera} 카메라-LiDAR 익스트린직',
+            STALE if legacy else MISSING,
+            detail,
+        )
     except (KeyError, ValueError) as exc:
-        return StageStatus(f'extrinsic {camera}', STALE, str(exc))
+        return StageStatus(
+            f'{camera} 카메라-LiDAR 익스트린직', STALE, str(exc)
+        )
     quality = run.manifest.get('quality', {})
     thresholds = calibration.get('extrinsic', {}).get('quality', {})
     mean = float(quality.get('mean_error_px', float('inf')))
@@ -117,25 +134,16 @@ def _extrinsic_status(
     except (FileNotFoundError, KeyError, ValueError):
         fresh = False
     if not fresh:
-        reasons.append('bound intrinsic is not the accepted latest intrinsic')
+        reasons.append('연결된 인트린직이 현재 승인 결과와 다름')
     state = STALE if reasons else OK
     detail = '; '.join(reasons) if reasons else f'mean {mean:.2f}px, p95 {p95:.2f}px'
-    return StageStatus(f'extrinsic {camera}', state, detail)
+    return StageStatus(f'{camera} 카메라-LiDAR 익스트린직', state, detail)
 
 
 def required_topics(sensors: dict[str, Any]) -> list[str]:
-    """Return the configured topics the verification step actually needs."""
+    """Return the neutral camera topic used by the current HMI workflow."""
     images = sensors.get('images', {})
-    topics = []
-    if images:
-        topics.extend(
-            configured_image_topic(sensors, side)[1]
-            for side in ('left', 'right')
-        )
-    lidar_topic = sensors.get('lidar', {}).get('points_topic')
-    if lidar_topic:
-        topics.append(str(lidar_topic))
-    return topics
+    return [configured_image_topic(sensors, 'camera')[1]] if images else []
 
 
 def topic_summary(sensors: dict[str, Any], timeout_sec: float = 3.0) -> str:
@@ -167,6 +175,8 @@ def scan_pipeline(
     calibration: dict[str, Any],
     *,
     check_topics: bool = True,
+    device: str = DEFAULT_DEVICE,
+    target: str | None = None,
 ) -> PipelineReport:
     """
     Scan current state without modifying files and recommend exactly one action.
@@ -179,42 +189,37 @@ def scan_pipeline(
     legacy_value = sensors.get('storage', {}).get('legacy_root_dir')
     legacy_root = Path(legacy_value) if legacy_value else None
     environment = _environment_status(sensors)
-    calibration_steps: list[tuple[StageStatus, str]] = [
-        (
-            _intrinsic_status(root, side, calibration, legacy_root),
-            f'ros2 launch the_calibrator intrinsic.launch.py camera:={side}',
+    _ = check_topics
+    selected_target = target or str(
+        calibration.get('intrinsic', {}).get(
+            'default_target', 'checkerboard'
         )
-        for side in ('left', 'right')
-    ]
-    calibration_steps.extend(
-        (
-            _extrinsic_status(root, side, calibration, legacy_root),
-            f'ros2 launch the_calibrator extrinsic.launch.py camera:={side}',
-        )
-        for side in ('left', 'right')
     )
-    topic_detail = topic_summary(sensors) if check_topics else 'not checked'
+    intrinsic = _intrinsic_status(root, 'camera', calibration, legacy_root)
+    command = (
+        'ros2 launch the_calibrator intrinsic_bringup.launch.py '
+        f'device:={device} target:={selected_target}'
+    )
     stages = (
         environment,
-        *(stage for stage, _command in calibration_steps),
-        StageStatus('verification', STALE, topic_detail),
+        intrinsic,
     )
 
     if environment.state != OK:
         return PipelineReport(
             stages,
-            f'Fix environment: {environment.detail}',
+            f'실행 환경을 먼저 준비하세요: {environment.detail}',
             ENVIRONMENT_COMMAND,
         )
-    for stage, command in calibration_steps:
-        if stage.state != OK:
-            return PipelineReport(
-                stages,
-                f'Run {stage.name}: {stage.detail}',
-                command,
-            )
+    if intrinsic.state != OK:
+        return PipelineReport(
+            stages,
+            f'{intrinsic.name}을 측정하세요: {intrinsic.detail}',
+            command,
+        )
     return PipelineReport(
         stages,
-        'Run final visual projection verification',
-        VERIFICATION_COMMAND,
+        '카메라 인트린직 결과가 준비되었습니다. '
+        'V=품질 보기, D=결과 그림, Enter=재측정',
+        command,
     )

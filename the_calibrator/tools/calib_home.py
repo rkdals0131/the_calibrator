@@ -24,6 +24,10 @@ def _parse_args(argv: list[str]) -> argparse.Namespace:
     parser.add_argument('--sensors-config', default=None)
     parser.add_argument('--calibration-config', default=None)
     parser.add_argument('--calib-dir', default=None)
+    parser.add_argument('--device', default='/dev/video2')
+    parser.add_argument(
+        '--target', choices=['checkerboard', 'charuco'], default='checkerboard'
+    )
     parser.add_argument('--once', action='store_true')
     parser.add_argument('--json', action='store_true')
     parser.add_argument('--no-topics', action='store_true')
@@ -41,6 +45,8 @@ def _scan(args: argparse.Namespace) -> tuple[Any, Any]:
         configs.sensors,
         configs.calibration,
         check_topics=not args.no_topics,
+        device=args.device,
+        target=args.target,
     )
     return configs, report
 
@@ -62,11 +68,6 @@ def report_json(report: Any) -> str:
         },
         indent=2,
     )
-
-
-def _default_camera(report: Any) -> str:
-    """Choose the camera prompt default from the recommended action."""
-    return 'right' if 'camera:=right' in report.next_command else 'left'
 
 
 def _resolved_recommendation(report: Any, args: argparse.Namespace) -> str:
@@ -95,8 +96,8 @@ def _run_command(
     """
     command = ' '.join(argv)
     console.print(Panel(
-        f'$ {command}\n출력: {output_hint}',
-        title='실행 확인',
+        f'{output_hint}\n\n[dim]내부 실행 명령: {command}[/dim]',
+        title='작업 실행 확인',
         border_style='cyan',
     ))
     if not ui.confirm(console, reader=reader):
@@ -121,8 +122,8 @@ def _run_command(
         return
     code = int(getattr(completed, 'returncode', 0) or 0)
     console.print(Panel(
-        f'return code: {code}',
-        title='실행 종료',
+        f'작업이 끝났습니다. (종료 코드: {code})',
+        title='작업 종료',
         border_style='green' if code == 0 else 'yellow',
     ))
     ui.pause(console, reader=reader)
@@ -215,6 +216,8 @@ def _dispatch(
             args.calib_dir,
             args.sensors_config,
             args.calibration_config,
+            args.device,
+            args.target,
         )
          if item.key == key),
         None,
@@ -225,22 +228,31 @@ def _dispatch(
         )
         ui.pause(console, reader=reader)
         return True
+    device = args.device
+    if action.needs_device:
+        device = ui.prompt_device(console, default=args.device, reader=reader)
+        if device is None:
+            return True
+    target = args.target
+    if action.needs_target:
+        target = ui.prompt_target(console, default=args.target, reader=reader)
+        if target is None:
+            return True
     camera = None
     if action.needs_camera:
         camera = ui.prompt_camera(
-            console,
-            default=_default_camera(report),
-            allow_both=action.allow_both_cameras,
-            reader=reader,
+            console, default='left', allow_both=False, reader=reader
         )
         if camera is None:
             return True
     argv = ui.resolve_action(
         action,
-        camera,
-        args.calib_dir,
-        args.sensors_config,
-        args.calibration_config,
+        device=device,
+        target=target,
+        camera=camera,
+        calib_dir=args.calib_dir,
+        sensors_config=args.sensors_config,
+        calibration_config=args.calibration_config,
     )
     _run_command(
         console, argv, action.output_hint, reader=reader, runner=runner
@@ -260,12 +272,18 @@ def _interactive_loop(console: Console, args: argparse.Namespace) -> int:
                 args.calib_dir,
                 args.sensors_config,
                 args.calibration_config,
+                args.device,
+                args.target,
             ),
             calib_root=root,
             config_dir=configs.package_share / 'config',
             next_command=_resolved_recommendation(report, args),
         )
-        raw = ui.ascii_input(console, '선택 (Enter/1-5/V/D/H/R/Q) > ')
+        raw = ui.ascii_input(
+            console,
+            '선택 (Enter=추천, 1=인트린직, 2=익스트린직, '
+            'V=품질, D=그림, Q=종료) > ',
+        )
         if raw is None:
             return 0
         if not _dispatch(console, raw, report, configs, args):
@@ -292,6 +310,8 @@ def main(argv: list[str] | None = None) -> int:
                 args.calib_dir,
                 args.sensors_config,
                 args.calibration_config,
+                args.device,
+                args.target,
             ),
             calib_root=Path(calibration_root(configs.sensors)),
             config_dir=configs.package_share / 'config',

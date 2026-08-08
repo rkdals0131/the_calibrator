@@ -20,6 +20,7 @@ def _append_optional(context, arguments: list[str], launch_name: str,
 def _intrinsic_node(context):
     arguments = [
         '--camera', _launch_value(context, 'camera'),
+        '--target', _launch_value(context, 'target'),
     ]
     _append_optional(context, arguments, 'sensors_config', '--sensors-config')
     _append_optional(context, arguments, 'calibration_config',
@@ -41,7 +42,12 @@ def _intrinsic_node(context):
 def generate_launch_description():
     """Create the ROS 2 launch description."""
     return LaunchDescription([
-        DeclareLaunchArgument('camera', default_value='left'),  # left | right
+        DeclareLaunchArgument('camera', default_value='camera'),
+        DeclareLaunchArgument(
+            'target',
+            default_value='checkerboard',
+            choices=['charuco', 'checkerboard'],
+        ),
         DeclareLaunchArgument('sensors_config', default_value=''),
         DeclareLaunchArgument('calibration_config', default_value=''),
         DeclareLaunchArgument('output', default_value=''),

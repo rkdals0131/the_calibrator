@@ -1,5 +1,7 @@
 """Tests for immutable calibration artifact publication."""
 
+import shutil
+
 import numpy as np
 import pytest
 
@@ -101,3 +103,48 @@ def test_intrinsic_capture_frames_publish_inside_atomic_run(tmp_path):
     capture_path = run.directory / 'captures' / '001.png'
     assert capture_path.read_bytes() == b'png bytes'
     assert run.manifest['capture_artifacts']['captures/001.png']
+
+
+def test_latest_run_is_found_by_manifest_id_after_directory_rename(tmp_path):
+    """A user-renamed run folder does not invalidate the accepted pointer."""
+    run = publish_intrinsic_run(
+        tmp_path,
+        camera='left',
+        intrinsic_data=_intrinsic_data(),
+        status='accepted',
+        run_id='stable-left-run',
+    )
+    renamed = tmp_path / 'runs' / '수동정리' / '노란테이프_왼쪽'
+    renamed.parent.mkdir()
+    run.directory.rename(renamed)
+
+    loaded = load_latest_run(tmp_path, 'left', 'intrinsic')
+
+    assert loaded.directory == renamed
+    assert loaded.manifest['run_id'] == 'stable-left-run'
+    assert bound_artifact(
+        loaded, 'intrinsic_artifact', 'intrinsic_sha256'
+    ).parent == renamed
+
+
+def test_duplicate_manifest_run_id_is_rejected_after_manual_copy(tmp_path):
+    """Manifest run_id remains a unique identity after folder changes."""
+    run = publish_intrinsic_run(
+        tmp_path,
+        camera='left',
+        intrinsic_data=_intrinsic_data(),
+        status='accepted',
+        run_id='stable-left-run',
+    )
+    shutil.copytree(run.directory, tmp_path / 'runs' / 'manual-copy')
+
+    with pytest.raises(ValueError, match='Duplicate calibration run ID'):
+        load_latest_run(tmp_path, 'left', 'intrinsic')
+    with pytest.raises(FileExistsError, match='run ID already exists'):
+        publish_intrinsic_run(
+            tmp_path,
+            camera='left',
+            intrinsic_data=_intrinsic_data(),
+            status='rejected',
+            run_id='stable-left-run',
+        )

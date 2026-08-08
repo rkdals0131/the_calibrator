@@ -8,6 +8,19 @@
 images:
   image_transport: compressed  # raw | compressed
 
+  # Neutral bench camera. Physical left/right assignment is deferred until the
+  # vehicle USB ports are fixed.
+  camera:
+    raw_topic: /the_calibrator/camera/image_raw
+    compressed_topic: /the_calibrator/camera/image_raw/compressed
+    camera_info_topic: /the_calibrator/camera/camera_info
+    optical_frame: calibration_camera_optical_frame
+    qos:
+      reliability: best_effort
+      durability: volatile
+      history: keep_last
+      depth: 1
+
   left:
     raw_topic: /perception/camera/left/source/image_raw
     compressed_topic: /perception/camera/left/source/image_raw/compressed
@@ -44,6 +57,6 @@ sync:
   slop_sec: 0.05
 
 storage:
-  # null uses $XDG_DATA_HOME/the_calibrator (normally ~/.local/share/the_calibrator).
-  # Override with --calib-dir or THE_CALIBRATOR_DATA_DIR.
-  root_dir:
+  # Relative paths resolve from the source package root, not the shell CWD.
+  # Override with an absolute --calib-dir or THE_CALIBRATOR_DATA_DIR.
+  root_dir: calib_data

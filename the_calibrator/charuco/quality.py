@@ -9,7 +9,7 @@ import cv2
 import numpy as np
 
 from the_calibrator.charuco.detector import CharucoDetection
-from the_calibrator.focus.metrics import laplacian_variance, to_gray
+from the_calibrator.calibration.image_quality import laplacian_variance, to_gray
 
 
 @dataclass(frozen=True)
@@ -86,7 +86,7 @@ def evaluate_capture(
             f'resolution changed: {expected_image_size} -> {image_size}',
         )
     if detection.charuco_corners is None or detection.charuco_ids is None:
-        return CaptureGateResult(False, 'ChArUco board not visible')
+        return CaptureGateResult(False, 'calibration target not visible')
 
     corners = np.asarray(
         detection.charuco_corners, dtype=np.float32
@@ -183,7 +183,11 @@ def _estimate_pose(
         [0.0, focal, height / 2.0],
         [0.0, 0.0, 1.0],
     ])
-    estimate_pose = getattr(cv2.aruco, 'estimatePoseCharucoBoard', None)
+    estimate_pose = (
+        getattr(cv2.aruco, 'estimatePoseCharucoBoard', None)
+        if hasattr(board, 'getDictionary')
+        else None
+    )
     if estimate_pose is not None:
         success, rvec, tvec = estimate_pose(
             image_points, ids.reshape(-1, 1), board, matrix, None, None, None
@@ -247,22 +251,3 @@ def _ids_collinear(board: object, ids: np.ndarray) -> bool:
     board_corners = np.asarray(board.getChessboardCorners(), dtype=np.float64)
     points = board_corners[ids, :2]
     return np.linalg.matrix_rank(points - points.mean(axis=0)) < 2
-
-
-def charuco_quality_metrics(
-    detection: CharucoDetection,
-    expected_corners: int,
-) -> dict[str, float]:
-    """Convert a ChArUco detection to score-friendly quality metrics."""
-    if not detection.visible or detection.charuco_corners is None:
-        return {}
-    count = int(len(detection.charuco_corners))
-    if count <= 0:
-        return {}
-    corners = detection.charuco_corners.reshape(-1, 2).astype(np.float64)
-    spread = np.std(corners, axis=0)
-    quality = float(min(1.0, np.linalg.norm(spread) / 200.0))
-    return {
-        'charuco_corner_count': float(count) / float(max(expected_corners, 1)),
-        'charuco_corner_quality': quality,
-    }
