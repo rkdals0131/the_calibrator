@@ -42,6 +42,7 @@ setup(
             'stereo_calibrator = the_calibrator.tools.stereo_calibrator:main',
             'extrinsic_calibrator = the_calibrator.tools.extrinsic_calibrator:main',
             'projection_debugger = the_calibrator.tools.projection_debugger:main',
+            'projection_diagnostic = the_calibrator.tools.projection_diagnostic:main',
             'calib_home = the_calibrator.tools.calib_home:main',
         ],
     },

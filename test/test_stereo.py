@@ -10,7 +10,11 @@ from the_calibrator.calibration.stereo import (
     stereo_result_yaml,
     StereoObservation,
 )
-from the_calibrator.charuco.board import CharucoBoardConfig, create_board
+from the_calibrator.charuco.board import (
+    board_corners,
+    CharucoBoardConfig,
+    create_board,
+)
 from the_calibrator.storage.artifacts import publish_intrinsic_run
 from the_calibrator.tools.stereo_calibrator import (
     _accepted_intrinsic,
@@ -70,7 +74,7 @@ def test_stereo_live_sample_requires_bound_size_frames_and_sync():
 
 
 def _synthetic_observations(board, left_camera, right_camera):
-    object_points = np.asarray(board.getChessboardCorners(), dtype=np.float64)
+    object_points = np.asarray(board_corners(board), dtype=np.float64)
     ids = np.arange(len(object_points), dtype=np.int32).reshape(-1, 1)
     true_rotation, _jacobian = cv2.Rodrigues(
         np.asarray([0.004, -0.018, 0.006], dtype=np.float64)

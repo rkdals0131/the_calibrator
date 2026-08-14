@@ -32,9 +32,7 @@ from the_calibrator.ros.qos import qos_profile
 from the_calibrator.storage.artifacts import (
     bound_artifact,
     CalibrationRun,
-    intrinsic_is_current,
     load_latest_run,
-    sha256_file,
 )
 from the_calibrator.storage.calibration_paths import (
     calibration_root,
@@ -43,7 +41,10 @@ from the_calibrator.storage.calibration_paths import (
 from the_calibrator.storage.yaml_io import read_yaml
 
 
-DEFAULT_COLOR_MAX_DEPTH_M = 30.0
+INTENSITY_MIN = 1.0
+INTENSITY_MAX = 400.0
+DEFAULT_Y_MIN_M = -10.0
+DEFAULT_Y_MAX_M = 10.0
 
 
 def _parse_args(argv: list[str]) -> argparse.Namespace:
@@ -60,9 +61,13 @@ def _parse_args(argv: list[str]) -> argparse.Namespace:
     parser.add_argument('--allow-image-scaling', action='store_true')
     parser.add_argument('--output-topic', default=None)
     parser.add_argument('--min-depth-m', type=float, default=None)
-    parser.add_argument('--color-max-depth-m', type=float, default=None)
+    parser.add_argument(
+        '--color-transformer', choices=['intensity', 'Y'], default='intensity'
+    )
+    parser.add_argument('--y-min-value', type=float, default=DEFAULT_Y_MIN_M)
+    parser.add_argument('--y-max-value', type=float, default=DEFAULT_Y_MAX_M)
     parser.add_argument('--max-points', type=int, default=30000)
-    parser.add_argument('--publish-hz', type=float, default=3.0)
+    parser.add_argument('--publish-hz', type=float, default=0.0)
     parser.add_argument('--point-radius', type=int, default=2)
     parser.add_argument('--queue-size', type=int, default=None)
     parser.add_argument('--slop-sec', type=float, default=None)
@@ -138,13 +143,19 @@ def _scale_camera_model(camera: CameraModel, width: int, height: int) -> CameraM
     )
 
 
+def _sample_indices(point_count: int, max_points: int) -> np.ndarray:
+    """Return deterministic indices shared by point and intensity arrays."""
+    indices = np.arange(point_count)
+    if max_points <= 0 or point_count <= max_points:
+        return indices
+    stride = max(1, int(math.ceil(point_count / float(max_points))))
+    return indices[::stride]
+
+
 def _sample_points(points_xyz: np.ndarray, max_points: int) -> np.ndarray:
     """Deterministically downsample a cloud for debug projection."""
     points = np.asarray(points_xyz, dtype=np.float64).reshape(-1, 3)
-    if max_points <= 0 or len(points) <= max_points:
-        return points
-    stride = max(1, int(math.ceil(len(points) / float(max_points))))
-    return points[::stride]
+    return points[_sample_indices(len(points), max_points)]
 
 
 def _project_debug_points(
@@ -152,7 +163,7 @@ def _project_debug_points(
     camera: CameraModel,
     transform: Transform,
     min_depth_m: float,
-) -> tuple[np.ndarray, np.ndarray]:
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
     """
     Project LiDAR points onto a raw camera image using distortion.
 
@@ -165,7 +176,12 @@ def _project_debug_points(
     depth_mask = depth > float(min_depth_m)
     safe = points_cam[depth_mask]
     if safe.size == 0:
-        return np.empty((0, 2), dtype=np.float64), np.empty(0, dtype=np.float64)
+        return (
+            np.empty((0, 2), dtype=np.float64),
+            np.empty(0, dtype=np.float64),
+            np.empty(0, dtype=np.int64),
+        )
+    source_indices = np.flatnonzero(depth_mask)
     uv = project_camera_points(safe, camera)
     inside = (
         (uv[:, 0] >= 0)
@@ -175,30 +191,50 @@ def _project_debug_points(
     )
     visible_uv = uv[inside]
     visible_depth = safe[inside, 2]
+    visible_indices = source_indices[inside]
     far_to_near = np.argsort(-visible_depth, kind='stable')
-    return visible_uv[far_to_near], visible_depth[far_to_near]
+    return (
+        visible_uv[far_to_near],
+        visible_depth[far_to_near],
+        visible_indices[far_to_near],
+    )
 
 
-def _depth_colors(
-    depth: np.ndarray,
-    min_depth_m: float,
-    max_depth_m: float,
-) -> np.ndarray:
-    """
-    Map depths to TURBO colors over a fixed range.
-
-    A fixed range keeps one color meaning one distance across frames. Per-frame
-    min/max normalization would rescale the palette whenever the scene changes,
-    which makes overlays impossible to compare while judging alignment.
-    """
-    span = max(float(max_depth_m) - float(min_depth_m), 1e-6)
+def _intensity_colors(intensity: np.ndarray) -> np.ndarray:
+    """Map fixed-range Ouster intensity values to a full rainbow palette."""
+    values = np.nan_to_num(
+        np.asarray(intensity, dtype=np.float64),
+        nan=INTENSITY_MIN,
+        posinf=INTENSITY_MAX,
+        neginf=INTENSITY_MIN,
+    )
     normalized = np.clip(
-        (np.asarray(depth, dtype=np.float64) - float(min_depth_m)) / span,
+        (values - INTENSITY_MIN) / (INTENSITY_MAX - INTENSITY_MIN),
         0.0,
         1.0,
     )
-    keys = np.rint(normalized * 255.0).astype(np.uint8).reshape(-1, 1)
+    keys = np.rint((1.0 - normalized) * 255.0).astype(np.uint8).reshape(-1, 1)
     return cv2.applyColorMap(keys, cv2.COLORMAP_TURBO)
+
+
+def _y_colors(values_y: np.ndarray, min_value: float, max_value: float) -> np.ndarray:
+    """Map cloud-frame Y from red at min to violet at max."""
+    values = np.nan_to_num(
+        np.asarray(values_y, dtype=np.float64),
+        nan=min_value,
+        posinf=max_value,
+        neginf=min_value,
+    )
+    normalized = np.clip(
+        (values - min_value) / (max_value - min_value),
+        0.0,
+        1.0,
+    )
+    hsv = np.zeros((normalized.size, 1, 3), dtype=np.uint8)
+    hsv[:, 0, 0] = np.rint(normalized * 135.0).astype(np.uint8)
+    hsv[:, 0, 1] = 255
+    hsv[:, 0, 2] = 255
+    return cv2.cvtColor(hsv, cv2.COLOR_HSV2BGR)
 
 
 def _draw_projected_pixels(
@@ -230,18 +266,28 @@ def _draw_projected_pixels(
 def _draw_debug_overlay(
     image_bgr: np.ndarray,
     points_xyz: np.ndarray,
+    color_values: np.ndarray,
     camera: CameraModel,
     transform: Transform,
     min_depth_m: float,
     point_radius_px: int = 2,
-    color_max_depth_m: float = DEFAULT_COLOR_MAX_DEPTH_M,
+    color_transformer: str = 'intensity',
+    y_min_value: float = DEFAULT_Y_MIN_M,
+    y_max_value: float = DEFAULT_Y_MAX_M,
 ) -> tuple[np.ndarray, int]:
-    """Draw projected LiDAR points far to near and return the visible count."""
+    """Draw scalar-colored LiDAR points and return the visible count."""
     overlay = image_bgr.copy()
-    uv, depth = _project_debug_points(points_xyz, camera, transform, min_depth_m)
+    uv, _depth, source_indices = _project_debug_points(
+        points_xyz, camera, transform, min_depth_m
+    )
     if len(uv) == 0:
         return overlay, 0
-    colors = _depth_colors(depth, min_depth_m, color_max_depth_m)
+    visible_values = color_values[source_indices]
+    colors = (
+        _intensity_colors(visible_values)
+        if color_transformer == 'intensity'
+        else _y_colors(visible_values, y_min_value, y_max_value)
+    )
     _draw_projected_pixels(overlay, uv, colors, point_radius_px)
     return overlay, int(len(uv))
 
@@ -268,20 +314,16 @@ class ProjectionDebugNode(Node):
             if args.min_depth_m is not None
             else float(projection_config.get('min_depth_m', 0.2))
         )
-        self.color_max_depth_m = (
-            float(args.color_max_depth_m)
-            if args.color_max_depth_m is not None
-            else float(projection_config.get(
-                'color_max_depth_m', DEFAULT_COLOR_MAX_DEPTH_M
-            ))
-        )
-        if self.color_max_depth_m <= self.min_depth_m:
-            raise ValueError(
-                f'color_max_depth_m {self.color_max_depth_m} must exceed '
-                f'min_depth_m {self.min_depth_m}'
-            )
         self.max_points = int(args.max_points)
         self.point_radius_px = int(args.point_radius)
+        self.color_transformer = str(args.color_transformer)
+        self.y_min_value = float(args.y_min_value)
+        self.y_max_value = float(args.y_max_value)
+        if (
+            self.color_transformer == 'Y'
+            and self.y_max_value <= self.y_min_value
+        ):
+            raise ValueError('y_max_value must be greater than y_min_value')
         self.publish_period_sec = 0.0
         if float(args.publish_hz) > 0.0:
             self.publish_period_sec = 1.0 / float(args.publish_hz)
@@ -331,7 +373,7 @@ class ProjectionDebugNode(Node):
         args: argparse.Namespace,
         sensors_config: dict,
     ) -> tuple[CameraModel, Transform, str]:
-        """Load an extrinsic and the exact intrinsic artifact bound by its run."""
+        """Load the current intrinsic and existing extrinsic transform."""
         root = calibration_root(sensors_config)
         if args.extrinsic:
             extrinsic_path = Path(args.extrinsic)
@@ -381,32 +423,17 @@ class ProjectionDebugNode(Node):
         extrinsic_path = bound_artifact(
             run, 'extrinsic_artifact', 'extrinsic_sha256'
         )
-        intrinsic_path = bound_artifact(
-            run, 'intrinsic_artifact', 'intrinsic_sha256'
-        )
         if args.intrinsic:
-            requested = Path(args.intrinsic)
-            if sha256_file(requested) != run.manifest['intrinsic_sha256']:
-                raise ValueError('Explicit intrinsic does not match extrinsic manifest')
-            intrinsic_path = requested
-        current = False
-        try:
-            current = intrinsic_is_current(
-                root, args.camera, str(run.manifest['intrinsic_sha256'])
+            intrinsic_path = Path(args.intrinsic)
+        else:
+            intrinsic_run = load_latest_run(root, args.camera, 'intrinsic')
+            intrinsic_path = bound_artifact(
+                intrinsic_run, 'intrinsic_artifact', 'intrinsic_sha256'
             )
-        except (FileNotFoundError, ValueError):
-            current = False
-        if not current and not args.allow_stale_intrinsic:
-            raise ValueError(
-                'Extrinsic is STALE: its intrinsic checksum does not match the '
-                'accepted latest intrinsic; pass --allow-stale-intrinsic only '
-                'for deliberate review'
-            )
-        warning = '' if current else 'STALE INTRINSIC OVERRIDE'
         return (
             _load_camera_model(intrinsic_path),
             _load_transform(extrinsic_path),
-            warning,
+            '',
         )
 
     def _decode_image(self, msg):
@@ -423,12 +450,25 @@ class ProjectionDebugNode(Node):
         try:
             image = self._decode_image(image_msg)
             cloud = decode_pointcloud2(cloud_msg)
+            if (
+                self.color_transformer == 'intensity'
+                and 'intensity' not in cloud.fields
+            ):
+                raise ValueError('PointCloud2 must include an intensity field')
             require_projection_frames(
                 self.transform,
                 image_frame=image.frame_id,
                 cloud_frame=cloud.frame_id,
             )
-            points = _sample_points(cloud.points_xyz, self.max_points)
+            sample_indices = _sample_indices(
+                len(cloud.points_xyz), self.max_points
+            )
+            points = cloud.points_xyz[sample_indices]
+            color_values = (
+                cloud.fields['intensity'][sample_indices]
+                if self.color_transformer == 'intensity'
+                else cloud.points_xyz[sample_indices, 1]
+            )
             live_size = (image.image_bgr.shape[1], image.image_bgr.shape[0])
             calibrated_size = (self.camera.width, self.camera.height)
             if live_size != calibrated_size and not self.args.allow_image_scaling:
@@ -444,11 +484,14 @@ class ProjectionDebugNode(Node):
             overlay, visible_count = _draw_debug_overlay(
                 image.image_bgr,
                 points,
+                color_values,
                 camera,
                 self.transform,
                 self.min_depth_m,
                 self.point_radius_px,
-                self.color_max_depth_m,
+                self.color_transformer,
+                self.y_min_value,
+                self.y_max_value,
             )
             self._draw_status(overlay, visible_count, len(points), image, cloud)
             self.publisher.publish(
@@ -462,11 +505,18 @@ class ProjectionDebugNode(Node):
     def _draw_status(self, image_bgr, visible_count: int, used_count: int,
                      image, cloud) -> None:
         """Draw compact debug text directly onto the overlay."""
+        color_status = (
+            f'intensity color: {INTENSITY_MIN:.0f}-{INTENSITY_MAX:.0f}'
+            if self.color_transformer == 'intensity'
+            else (
+                f'Y color: {self.y_min_value:.2f}-{self.y_max_value:.2f}m '
+                f'({cloud.frame_id})'
+            )
+        )
         lines = [
             f'{self.camera_name} projection debug',
             f'visible: {visible_count}/{used_count}  radius: {self.point_radius_px}px',
-            f'depth color: {self.min_depth_m:.1f}-{self.color_max_depth_m:.1f}m '
-            '(near on top)',
+            f'{color_status}  (min red, max violet)',
             f'image: {image.frame_id}  cloud: {cloud.frame_id}',
         ]
         if self.artifact_warning:
@@ -498,6 +548,10 @@ def main(argv: list[str] | None = None) -> int:
         rclpy.spin(node)
         return 0
     except KeyboardInterrupt:
+        return 0
+    except RuntimeError:
+        if rclpy.ok():
+            raise
         return 0
     finally:
         node.destroy_node()

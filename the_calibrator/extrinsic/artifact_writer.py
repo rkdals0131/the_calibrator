@@ -200,7 +200,11 @@ def publish_solution(
         extrinsic_data=data,
         status=status,
         sample_metadata=session.sample_dicts(),
-        extra_artifacts=extrinsic_debug_artifacts(data['quality']),
+        extra_artifacts=extrinsic_debug_artifacts(
+            data['quality'],
+            session.correspondences,
+            session.intrinsic_image_size,
+        ),
     )
     if args.output:
         write_yaml(Path(args.output), data)

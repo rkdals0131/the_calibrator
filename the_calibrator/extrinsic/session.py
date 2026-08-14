@@ -4,6 +4,8 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field, replace
 
+import numpy as np
+
 from the_calibrator.calibration.extrinsic import Correspondence
 
 
@@ -45,6 +47,9 @@ class ExtrinsicSession:
     max_sync_delta_sec: float
     correspondences: list[Correspondence] = field(default_factory=list)
     samples: list[SampleMetadata] = field(default_factory=list)
+    sample_images: dict[int, np.ndarray] = field(
+        default_factory=dict, repr=False
+    )
 
     def append_sample(
         self,
@@ -56,6 +61,7 @@ class ExtrinsicSession:
         cloud_frame: str,
         image_stamp_sec: float,
         cloud_stamp_sec: float,
+        image: np.ndarray | None = None,
     ) -> list[Correspondence]:
         """Validate one captured pair and append it atomically to the session."""
         if not image_points or not cloud_points:
@@ -124,13 +130,17 @@ class ExtrinsicSession:
                 stamp_delta_sec=delta,
             )
         )
+        if image is not None:
+            self.sample_images[sample_id] = image.copy()
         return new_items
 
     def undo_last_sample(self) -> int:
         """Remove the most recently appended sample as one group."""
         if not self.samples:
             return 0
-        removed_ids = set(self.samples.pop().correspondence_ids)
+        removed_sample = self.samples.pop()
+        removed_ids = set(removed_sample.correspondence_ids)
+        self.sample_images.pop(removed_sample.sample_id, None)
         self.correspondences[:] = [
             item for item in self.correspondences if item.id not in removed_ids
         ]
@@ -145,6 +155,7 @@ class ExtrinsicSession:
         if len(self.correspondences) == before:
             return False
         updated = []
+        removed_sample_ids = []
         for sample in self.samples:
             remaining = tuple(
                 item_id for item_id in sample.correspondence_ids
@@ -152,7 +163,11 @@ class ExtrinsicSession:
             )
             if remaining:
                 updated.append(replace(sample, correspondence_ids=remaining))
+            else:
+                removed_sample_ids.append(sample.sample_id)
         self.samples[:] = updated
+        for sample_id in removed_sample_ids:
+            self.sample_images.pop(sample_id, None)
         return True
 
     def sample_dicts(self) -> list[dict[str, object]]:

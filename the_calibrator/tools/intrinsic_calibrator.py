@@ -6,8 +6,9 @@ from __future__ import annotations
 
 import argparse
 import colorsys
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import datetime
+import io
 import os
 from pathlib import Path
 import sys
@@ -37,6 +38,7 @@ os.environ.setdefault('QT_LOGGING_RULES', 'qt.qpa.fonts=false')
 
 import cv2  # noqa: E402
 import numpy as np
+import yaml
 
 _configure_qt_fonts()
 
@@ -49,6 +51,9 @@ from the_calibrator.calibration.diagnostics import (
     render_undistort_preview,
     reprojection_stats,
 )
+from the_calibrator.calibration.distortion_diagnostics import (
+    boundary_normalized_points,
+)
 from the_calibrator.calibration.intrinsic_preview import (
     IntrinsicPreviewAnalyzer,
     IntrinsicPreviewConfig,
@@ -56,11 +61,11 @@ from the_calibrator.calibration.intrinsic_preview import (
     IntrinsicPreviewResult,
 )
 from the_calibrator.calibration.intrinsic import (
-    calibrate_pinhole,
-    calibrate_charuco_pinhole,
+    calibrate_intrinsic_candidates,
     camera_info_yaml,
     corner_coverage_heatmap,
     coverage_status,
+    IntrinsicModelSelection,
 )
 from the_calibrator.charuco.board import (
     config_from_mapping as charuco_config_from_mapping,
@@ -89,6 +94,9 @@ from the_calibrator.storage.yaml_io import write_yaml
 SAVE_KEY_COOLDOWN_SEC = 2.0
 EDIT_KEY_COOLDOWN_SEC = 0.2
 CAPTURE_FLASH_SEC = 0.6
+LEFT_KEYS = {2424832, 65361}
+RIGHT_KEYS = {2555904, 65363}
+DELETE_KEYS = {3014656, 65535, 127}
 
 
 @dataclass
@@ -99,11 +107,149 @@ class CaptureSession:
     ids: list = field(default_factory=list)
     frames: list = field(default_factory=list)
     poses: list[CharucoPose] = field(default_factory=list)
+    blur_scores: list[float] = field(default_factory=list)
+    source_capture_indices: list[int] = field(default_factory=list)
     image_size: tuple[int, int] | None = None
+    revision: int = 0
+    capture_sequence: int = 0
+
+    def remove(self, index: int) -> None:
+        """Remove one operator-selected capture while preserving alignment."""
+        aligned_values = [
+            self.corners,
+            self.ids,
+            self.frames,
+            self.poses,
+            self.blur_scores,
+        ]
+        if self.source_capture_indices:
+            aligned_values.append(self.source_capture_indices)
+        for values in aligned_values:
+            values.pop(index)
+        self.revision += 1
+        if not self.corners:
+            self.image_size = None
+
+    def excluding(self, indices: tuple[int, ...]) -> 'CaptureSession':
+        """Return the solve dataset without automatically rejected views."""
+        excluded = set(indices)
+        kept = [
+            index for index in range(len(self.corners))
+            if index not in excluded
+        ]
+        return CaptureSession(
+            corners=[self.corners[index] for index in kept],
+            ids=[self.ids[index] for index in kept],
+            frames=[self.frames[index] for index in kept] if self.frames else [],
+            poses=[self.poses[index] for index in kept] if self.poses else [],
+            blur_scores=[
+                self.blur_scores[index] for index in kept
+            ] if self.blur_scores else [],
+            source_capture_indices=[
+                self.source_capture_indices[index] for index in kept
+            ] if self.source_capture_indices else [],
+            image_size=self.image_size,
+            revision=self.revision,
+            capture_sequence=self.capture_sequence,
+        )
+
+
+@dataclass(frozen=True)
+class ProvisionalSolve:
+    """Background result bound to one observation revision."""
+
+    revision: int
+    selection: IntrinsicModelSelection
+    source_capture_indices: tuple[int, ...]
+    solved_at: float
+
+
+class ProvisionalSolver:
+    """Solve only the newest immutable observation snapshot."""
+
+    def __init__(
+        self,
+        board,
+        intrinsic_config: dict,
+        prefer_charuco_api: bool,
+        on_result,
+        on_error,
+    ) -> None:
+        """Start one worker owned by the intrinsic UI session."""
+        self._board = board
+        self._intrinsic_config = intrinsic_config
+        self._prefer_charuco_api = prefer_charuco_api
+        self._on_result = on_result
+        self._on_error = on_error
+        self._condition = threading.Condition()
+        self._pending = None
+        self._stopping = False
+        self._thread = threading.Thread(
+            target=self._run,
+            name='intrinsic_provisional_solver',
+            daemon=True,
+        )
+        self._thread.start()
+
+    def submit(self, session: CaptureSession) -> None:
+        """Replace pending work with the current observation revision."""
+        if session.image_size is None or len(session.corners) < 4:
+            return
+        request = (
+            session.revision,
+            [np.asarray(value).copy() for value in session.corners],
+            [np.asarray(value).copy() for value in session.ids],
+            tuple(session.image_size),
+            tuple(
+                session.source_capture_indices
+                if session.source_capture_indices
+                else range(1, len(session.corners) + 1)
+            ),
+        )
+        with self._condition:
+            if self._stopping:
+                return
+            self._pending = request
+            self._condition.notify()
+
+    def stop(self) -> None:
+        """Discard pending work and join the owned worker."""
+        with self._condition:
+            self._stopping = True
+            self._pending = None
+            self._condition.notify()
+        self._thread.join()
+
+    def _run(self) -> None:
+        while True:
+            with self._condition:
+                while self._pending is None and not self._stopping:
+                    self._condition.wait()
+                if self._stopping:
+                    return
+                revision, corners, ids, image_size, source_indices = self._pending
+                self._pending = None
+            try:
+                selection = calibrate_intrinsic_candidates(
+                    corners,
+                    ids,
+                    self._board,
+                    image_size,
+                    self._intrinsic_config,
+                    prefer_charuco_api=self._prefer_charuco_api,
+                )
+                self._on_result(ProvisionalSolve(
+                    revision=revision,
+                    selection=selection,
+                    source_capture_indices=source_indices,
+                    solved_at=time.monotonic(),
+                ))
+            except Exception as exc:
+                self._on_error(revision, exc)
 
 
 def _configure_stdout() -> None:
-    """Make launch-captured console logs visible as each line is printed."""
+    """Flush console logs line by line during an interactive session."""
     try:
         sys.stdout.reconfigure(line_buffering=True)
     except AttributeError:
@@ -123,9 +269,7 @@ def _key_allowed(key: int, key_state: dict[int, float]) -> bool:
 def _parse_args(argv: list[str]) -> argparse.Namespace:
     """Parse command-line arguments."""
     parser = argparse.ArgumentParser()
-    parser.add_argument(
-        '--camera', choices=['camera', 'left', 'right'], default='camera'
-    )
+    parser.add_argument('--camera', choices=['left', 'right'], default='left')
     parser.add_argument(
         '--target', choices=['charuco', 'checkerboard'], default='checkerboard'
     )
@@ -139,7 +283,7 @@ def _parse_args(argv: list[str]) -> argparse.Namespace:
 
 
 def _coverage_config(calibration_config: dict) -> tuple:
-    """Return live coverage thresholds and fixed grid dimensions."""
+    """Return coarse and directional live coverage thresholds."""
     intrinsic = calibration_config.get('intrinsic', {})
     coverage = intrinsic.get('coverage', {})
     return (
@@ -147,6 +291,8 @@ def _coverage_config(calibration_config: dict) -> tuple:
          int(coverage.get('grid_rows', 6))),
         float(coverage.get('target_filled_ratio', 0.80)),
         float(coverage.get('min_tilt_span_deg', 20.0)),
+        float(coverage.get('required_radius_ratio', 0.90)),
+        int(coverage.get('min_distinct_views_per_sector', 2)),
     )
 
 
@@ -154,7 +300,13 @@ def _coverage_snapshot(session: CaptureSession, args, calibration_config: dict,
                        fallback_image_size: tuple[int, int]):
     """Return heatmap and progress for the current capture session."""
     image_size = session.image_size or fallback_image_size
-    grid_size, target_ratio, min_tilt = _coverage_config(calibration_config)
+    (
+        grid_size,
+        target_ratio,
+        min_tilt,
+        required_radius,
+        min_sector_views,
+    ) = _coverage_config(calibration_config)
     heatmap = corner_coverage_heatmap(
         session.corners, image_size, grid_size
     )
@@ -166,6 +318,8 @@ def _coverage_snapshot(session: CaptureSession, args, calibration_config: dict,
         target_ratio,
         min_tilt,
         grid_size,
+        required_radius,
+        min_sector_views,
     )
     return heatmap, status
 
@@ -220,6 +374,33 @@ def _draw_coverage_hud(image, heatmap: dict, status, poses: list[CharucoPose]):
         1,
         lineType=cv2.LINE_AA,
     )
+    sector = status.sector_coverage
+    if sector is not None:
+        sector_y = text_y + 48
+        for index, label in enumerate(
+            ('R', 'BR', 'B', 'BL', 'L', 'TL', 'T', 'TR')
+        ):
+            passed = (
+                sector.max_radius_ratio[index]
+                >= sector.required_radius_ratio
+                and sector.distinct_views[index]
+                >= sector.min_distinct_views
+            )
+            color = (80, 220, 100) if passed else (60, 80, 240)
+            cv2.putText(
+                output,
+                f'{label}:{sector.max_radius_ratio[index]:.2f}/'
+                f'{sector.distinct_views[index]}',
+                (
+                    x_start + (index % 2) * 105,
+                    sector_y + (index // 2) * 18,
+                ),
+                cv2.FONT_HERSHEY_SIMPLEX,
+                0.38,
+                color,
+                1,
+                lineType=cv2.LINE_AA,
+            )
     cv2.putText(
         output,
         f'distance span {status.distance_span_m:.2f} m',
@@ -233,6 +414,33 @@ def _draw_coverage_hud(image, heatmap: dict, status, poses: list[CharucoPose]):
     if poses:
         _draw_pose_bars(output, poses, x_start, text_y + 30, grid_width)
     return output
+
+
+def _next_capture_instruction(status, selection) -> str:
+    """Return one concrete action from actual support and model evidence."""
+    sector = status.sector_coverage
+    if sector is not None and not sector.ready:
+        labels = (
+            'right', 'lower-right', 'bottom', 'lower-left',
+            'left', 'upper-left', 'top', 'upper-right',
+        )
+        index = sector.weakest_sector
+        return (
+            f'NEXT: move board to {labels[index]} outer field '
+            f'(rho {sector.max_radius_ratio[index]:.2f}/'
+            f'{sector.required_radius_ratio:.2f}, '
+            f'views {sector.distinct_views[index]}/'
+            f'{sector.min_distinct_views})'
+        )
+    if status.tilt_span_deg < status.required_tilt_span_deg:
+        return 'NEXT: vary board tilt around another axis'
+    if selection is None:
+        return 'NEXT: keep collecting diverse views for provisional solve'
+    if not selection.selected.physical.valid:
+        return 'MODEL FOLDS: add repeated corner/edge views before saving'
+    if not selection.accepted:
+        return 'MODEL UNSTABLE: review high-error views and outer coverage'
+    return 'READY TO SAVE: coverage and provisional model gates pass'
 
 
 def _draw_pose_bars(image, poses: list[CharucoPose], x_pos: int,
@@ -269,7 +477,9 @@ def _overlay(image, camera: str, session: CaptureSession,
              show_hud: bool, preview: IntrinsicPreviewResult | None,
              source_sequence: int, source_fps: float, source_age_ms: float,
              display_fps: float, preview_lag: int,
-             preview_error: str | None = None):
+             preview_error: str | None = None,
+             provisional: ProvisionalSolve | None = None,
+             provisional_error: str | None = None):
     """Draw live rates, capture feedback, coverage, and next action."""
     output = image.copy()
     fallback_size = (image.shape[1], image.shape[0])
@@ -278,11 +488,36 @@ def _overlay(image, camera: str, session: CaptureSession,
     )
     if show_hud:
         output = _draw_coverage_hud(output, heatmap, status, session.poses)
-    cta = (
-        'READY: press s to solve and save'
-        if status is not None and status.ready
-        else 'Move board across image and vary tilt/distance'
-    )
+    selection = provisional.selection if provisional is not None else None
+    cta = _next_capture_instruction(status, selection)
+    if provisional_error:
+        model_lines = [f'Provisional error: {provisional_error}']
+    elif provisional is None:
+        model_lines = ['Provisional: collecting/solving']
+    else:
+        model_lines = [
+            f'Provisional r{provisional.revision}: '
+            f'selected {provisional.selection.selected.name}',
+        ]
+        removed = provisional.selection.selected.result.removed_capture_indices
+        if removed:
+            model_lines.append(
+                'AUTO-EXCLUDED captures: ' + ', '.join(
+                    str(provisional.source_capture_indices[index])
+                    for index in removed
+                )
+            )
+        for candidate in provisional.selection.candidates:
+            held = candidate.held_out
+            held_text = (
+                f'HO p95 {held.p95_px:.2f} / outer {held.outer_p95_px:.2f}'
+                if held is not None else 'HO unavailable'
+            )
+            model_lines.append(
+                f'{candidate.name}: RMS {candidate.result.rms_px:.3f} | '
+                f'{held_text} | detJ {candidate.physical.min_det_j:.3g} | '
+                f'{"PASS" if candidate.eligible else "FAIL"}'
+            )
     if preview_error:
         preview_line = f'Preview error: {preview_error}'
     elif preview is None:
@@ -298,9 +533,10 @@ def _overlay(image, camera: str, session: CaptureSession,
         f'RX {source_fps:.1f} Hz | UI {display_fps:.1f} Hz | '
         f'age {source_age_ms:.0f} ms | frame {source_sequence}',
         preview_line,
+        *model_lines,
         f'Last: {gate.reason} | blur {gate.blur_laplacian:.1f}',
         cta,
-        'SPACE/C capture | U undo | H HUD',
+        'SPACE/C capture | U undo | arrows review | DEL remove | H HUD',
         'S solve+save | Q/ESC quit',
     ]
     panel_height = 18 + len(lines) * 21
@@ -314,7 +550,7 @@ def _overlay(image, camera: str, session: CaptureSession,
         color = (0, 255, 0)
         if idx == 2 and (preview is None or not preview.visible):
             color = (0, 180, 255)
-        if idx == 3 and not gate.accepted:
+        if 'FAIL' in line or 'FOLD' in line or 'error:' in line.lower():
             color = (0, 180, 255)
         cv2.putText(output, line, (10, 21 + idx * 21),
                     cv2.FONT_HERSHEY_SIMPLEX, 0.48, color, 1,
@@ -347,8 +583,54 @@ def _draw_charuco_corner_flash(image, corners, ids):
     return output
 
 
-def _display_frame(frame, capture_flash: dict) -> object:
-    """Return the latest live image or the brief captured-frame flash."""
+def _display_frame(
+    frame,
+    capture_flash: dict,
+    session: CaptureSession,
+    review_index: int | None,
+    provisional: ProvisionalSolve | None = None,
+) -> object:
+    """Return the live, capture-flash, or operator-selected review frame."""
+    if review_index is not None and session.frames:
+        index = min(max(int(review_index), 0), len(session.frames) - 1)
+        output = _draw_charuco_corner_flash(
+            session.frames[index], session.corners[index], session.ids[index]
+        )
+        per_view_error = None
+        if provisional is not None and provisional.revision == session.revision:
+            errors = provisional.selection.selected.result.per_view_errors_px
+            if index < len(errors) and np.isfinite(errors[index]):
+                per_view_error = float(errors[index])
+        ratios, _sectors = boundary_normalized_points(
+            session.corners[index], session.image_size
+        )
+        detail = (
+            f'blur {session.blur_scores[index]:.1f} | '
+            f'max rho {float(np.max(ratios)):.2f}'
+        )
+        if per_view_error is not None:
+            detail += f' | view error {per_view_error:.3f}px'
+        cv2.putText(
+            output,
+            f'REVIEW {index + 1}/{len(session.frames)} | arrows | DEL remove',
+            (12, output.shape[0] - 18),
+            cv2.FONT_HERSHEY_SIMPLEX,
+            0.55,
+            (0, 220, 255),
+            2,
+            lineType=cv2.LINE_AA,
+        )
+        cv2.putText(
+            output,
+            detail,
+            (12, output.shape[0] - 42),
+            cv2.FONT_HERSHEY_SIMPLEX,
+            0.50,
+            (0, 220, 255),
+            1,
+            lineType=cv2.LINE_AA,
+        )
+        return output
     if (time.monotonic() < float(capture_flash.get('until', 0.0))
             and capture_flash.get('frame') is not None):
         return _draw_charuco_corner_flash(
@@ -359,8 +641,53 @@ def _display_frame(frame, capture_flash: dict) -> object:
     return frame.copy()
 
 
+def _observations_artifact(session: CaptureSession) -> bytes:
+    """Serialize aligned corners, IDs, offsets, poses, and image size."""
+    offsets = [0]
+    corner_rows = []
+    id_rows = []
+    for corners, ids in zip(session.corners, session.ids):
+        points = np.asarray(corners, dtype=np.float32).reshape(-1, 2)
+        corner_rows.append(points)
+        id_rows.append(np.asarray(ids, dtype=np.int32).reshape(-1))
+        offsets.append(offsets[-1] + len(points))
+    pose_rows = np.asarray([
+        [
+            pose.center_x_ratio,
+            pose.center_y_ratio,
+            pose.area_ratio,
+            pose.tilt_deg,
+            pose.distance_m,
+        ]
+        for pose in session.poses
+    ], dtype=np.float64)
+    buffer = io.BytesIO()
+    np.savez_compressed(
+        buffer,
+        corners=np.concatenate(corner_rows).astype(np.float32),
+        ids=np.concatenate(id_rows).astype(np.int32),
+        offsets=np.asarray(offsets, dtype=np.int64),
+        poses=pose_rows,
+        blur_laplacian=np.asarray(session.blur_scores, dtype=np.float64),
+        source_capture_indices=np.asarray(
+            session.source_capture_indices
+            if len(session.source_capture_indices) == len(session.corners)
+            else np.arange(1, len(session.corners) + 1),
+            dtype=np.int32,
+        ),
+        image_size=np.asarray(session.image_size, dtype=np.int32),
+    )
+    return buffer.getvalue()
+
+
+def _yaml_artifact(data: dict) -> bytes:
+    """Encode one diagnostic mapping without introducing another file API."""
+    return yaml.safe_dump(data, sort_keys=False).encode('utf-8')
+
+
 def _save(args: argparse.Namespace, sensors_config: dict, calibration_config: dict,
-          board, session: CaptureSession):
+          board, session: CaptureSession, *, source_run_id: str | None = None,
+          excluded_source_capture_indices: tuple[int, ...] = ()):
     """Run target calibration and save a YAML result."""
     minimum = _minimum_captures(args, calibration_config)
     if len(session.corners) < minimum:
@@ -368,25 +695,36 @@ def _save(args: argparse.Namespace, sensors_config: dict, calibration_config: di
     if session.image_size is None:
         raise ValueError('No valid calibration-target captures yet')
     intrinsic = calibration_config.get('intrinsic', {})
-    calibrate = (
-        calibrate_charuco_pinhole
-        if args.target == 'charuco'
-        else calibrate_pinhole
-    )
-    result = calibrate(
+    selection = calibrate_intrinsic_candidates(
         session.corners,
         session.ids,
         board,
         session.image_size,
-        intrinsic['quality_labels'],
-        intrinsic.get('outlier_rejection'),
+        intrinsic,
+        prefer_charuco_api=args.target == 'charuco',
     )
-    camera_name = (
-        'calibration_camera'
-        if args.camera == 'camera'
-        else f'{args.camera}_camera'
+    result = selection.selected.result
+    solve_session = session.excluding(result.removed_capture_indices)
+    removed_positions = set(result.removed_capture_indices)
+    used_errors = tuple(
+        error for index, error in enumerate(result.per_view_errors_px)
+        if index not in removed_positions
     )
+    debug_result = result
+    if result.removed_capture_indices:
+        debug_result = replace(
+            result,
+            per_view_errors_px=used_errors,
+            removed_capture_indices=(),
+        )
+    camera_name = f'{args.camera}_camera'
     data = camera_info_yaml(result, camera_name)
+    if result.removed_capture_indices:
+        data['outlier_removed_capture_indices'] = [
+            int(session.source_capture_indices[index])
+            if session.source_capture_indices else index + 1
+            for index in result.removed_capture_indices
+        ]
     data['calibration_date'] = datetime.now().strftime('%Y-%m-%d %H:%M:%S')
     data['target_type'] = args.target
     if args.target == 'charuco':
@@ -400,10 +738,19 @@ def _save(args: argparse.Namespace, sensors_config: dict, calibration_config: di
             checkerboard['squares_y']
         ) - 1
         data['checkerboard'] = checkerboard
-    heatmap = corner_coverage_heatmap(session.corners, session.image_size)
+    heatmap = corner_coverage_heatmap(
+        solve_session.corners, solve_session.image_size
+    )
     data['corner_coverage_heatmap'] = heatmap
-    data['captured_frame_count'] = len(session.frames)
-    stats = reprojection_stats(result.per_view_errors_px)
+    data['captured_frame_count'] = len(solve_session.frames)
+    if source_run_id is not None:
+        data['reprocessed_from_run_id'] = source_run_id
+        data['excluded_source_capture_indices'] = [
+            int(value) for value in excluded_source_capture_indices
+        ]
+    data['model_selection'] = selection.as_yaml()
+    data['physical_validity'] = selection.selected.physical.as_yaml()
+    stats = reprojection_stats(used_errors)
     if stats is not None:
         data['reprojection_error_stats'] = stats.as_yaml()
     std_summary = intrinsic_std_summary(
@@ -411,35 +758,71 @@ def _save(args: argparse.Namespace, sensors_config: dict, calibration_config: di
     )
     if std_summary:
         data['intrinsic_std_summary'] = std_summary
-    save_frames = bool(intrinsic.get('save_capture_frames', False))
+    save_frames = bool(intrinsic.get('save_capture_frames', True))
     data['capture_frames_saved'] = save_frames
-    extra_artifacts = {}
+    extra_artifacts = {
+        'observations.npz': _observations_artifact(solve_session),
+    }
+    for candidate in selection.candidates:
+        extra_artifacts[
+            f'models/{candidate.name}.yaml'
+        ] = _yaml_artifact(candidate.as_yaml())
     if save_frames:
-        for index, frame in enumerate(session.frames, start=1):
+        for index, frame in enumerate(solve_session.frames, start=1):
             ok, encoded = cv2.imencode('.png', frame)
             if not ok:
                 raise OSError(f'Failed to encode captured frame {index}')
             extra_artifacts[f'captures/{index:03d}.png'] = encoded.tobytes()
         data['capture_frames_directory'] = 'captures'
+    _heatmap, readiness = _coverage_snapshot(
+        solve_session, args, calibration_config, solve_session.image_size
+    )
+    if readiness.sector_coverage is not None:
+        data['directional_corner_coverage'] = (
+            readiness.sector_coverage.as_yaml()
+        )
     extra_artifacts.update(intrinsic_debug_artifacts(
-        session.corners,
-        session.ids,
+        solve_session.corners,
+        solve_session.ids,
         board,
-        result,
+        debug_result,
         heatmap,
-        session.frames[-1] if session.frames else None,
+        solve_session.frames[-1] if solve_session.frames else None,
         view_error_threshold_px=float(
             intrinsic.get('outlier_rejection', {}).get(
                 'max_view_error_px', 1.5
             )
         ),
+        physical=selection.selected.physical,
+        sector_coverage=readiness.sector_coverage,
+        model_selection=selection,
     ))
     data['debug_images_directory'] = 'debug'
-    _heatmap, readiness = _coverage_snapshot(
-        session, args, calibration_config, session.image_size
-    )
     data['coverage_ready'] = readiness.ready
-    accepted = result.quality_label in {'GOOD', 'USABLE'} and readiness.ready
+    max_view_error = float(
+        intrinsic.get('outlier_rejection', {}).get(
+            'max_view_error_px', 1.5
+        )
+    )
+    high_error_indices = [
+        index + 1
+        for index, error in enumerate(result.per_view_errors_px)
+        if (
+            index not in removed_positions
+            and np.isfinite(error)
+            and float(error) > max_view_error
+        )
+    ]
+    data['unresolved_high_error_capture_indices'] = high_error_indices
+    failures = []
+    if not readiness.ready:
+        failures.append('directional/pose coverage is incomplete')
+    if not selection.accepted:
+        failures.append(selection.reason)
+    if high_error_indices:
+        failures.append('high-error captures require operator review')
+    data['acceptance_failures'] = failures
+    accepted = not failures
     data['status'] = 'accepted' if accepted else 'rejected'
     run = publish_intrinsic_run(
         calibration_root(sensors_config),
@@ -496,10 +879,14 @@ def _capture_full_resolution(
         'ids': ids if gate.accepted else None,
     })
     if gate.accepted and gate.pose is not None:
+        session.capture_sequence += 1
         session.corners.append(corners)
         session.ids.append(ids)
         session.frames.append(captured_frame)
         session.poses.append(gate.pose)
+        session.blur_scores.append(float(gate.blur_laplacian))
+        session.source_capture_indices.append(session.capture_sequence)
+        session.revision += 1
         if session.image_size is None:
             session.image_size = (
                 captured_frame.shape[1], captured_frame.shape[0]
@@ -518,7 +905,8 @@ def _capture_full_resolution(
 def _handle_key(args: argparse.Namespace, configs, board, frame,
                 capture_detector, gate_config, session: CaptureSession,
                 logger, key: int, key_state: dict[int, float],
-                capture_flash: dict, display_state: dict) -> bool:
+                capture_flash: dict, display_state: dict,
+                provisional_solver: ProvisionalSolver | None = None) -> bool:
     """Handle OpenCV keyboard shortcuts for intrinsic capture."""
     if key < 0:
         return False
@@ -536,14 +924,44 @@ def _handle_key(args: argparse.Namespace, configs, board, frame,
             logger,
             capture_flash,
         )
+        display_state['review_index'] = None
+        if (
+            display_state['capture_gate'].accepted
+            and provisional_solver is not None
+        ):
+            provisional_solver.submit(session)
     elif key == ord('u') and session.corners:
-        session.corners.pop()
-        session.ids.pop()
-        session.frames.pop()
-        session.poses.pop()
-        if not session.corners:
-            session.image_size = None
+        session.remove(len(session.corners) - 1)
+        display_state['review_index'] = None
+        if provisional_solver is not None:
+            provisional_solver.submit(session)
         logger(f'Undo: {len(session.corners)} frames remain')
+    elif key in LEFT_KEYS and session.corners:
+        current = display_state.get('review_index')
+        display_state['review_index'] = (
+            len(session.corners) - 1
+            if current is None else (int(current) - 1) % len(session.corners)
+        )
+    elif key in RIGHT_KEYS and session.corners:
+        current = display_state.get('review_index')
+        display_state['review_index'] = (
+            0 if current is None else (int(current) + 1) % len(session.corners)
+        )
+    elif key in DELETE_KEYS and session.corners:
+        current = display_state.get('review_index')
+        if current is not None:
+            removed = int(current)
+            session.remove(removed)
+            display_state['review_index'] = (
+                min(removed, len(session.corners) - 1)
+                if session.corners else None
+            )
+            if provisional_solver is not None:
+                provisional_solver.submit(session)
+            logger(
+                f'Deleted capture {removed + 1}: '
+                f'{len(session.corners)} frames remain'
+            )
     elif key == ord('h'):
         display_state['show_hud'] = not display_state.get('show_hud', True)
     elif key == ord('s'):
@@ -568,7 +986,8 @@ def _handle_key(args: argparse.Namespace, configs, board, frame,
                 )
                 if result.removed_capture_indices:
                     removed = ', '.join(
-                        str(index + 1)
+                        str(session.source_capture_indices[index])
+                        if session.source_capture_indices else str(index + 1)
                         for index in result.removed_capture_indices
                     )
                     logger(f'Outlier capture removed and re-solved: {removed}')
@@ -593,8 +1012,10 @@ def _run_ros(
     executor = None
     spin_thread = None
     preview_worker = None
+    provisional_solver = None
     try:
-        node = IntrinsicImageNode(configs.sensors, args.camera)
+        topic_key = 'camera'
+        node = IntrinsicImageNode(configs.sensors, topic_key)
         executor = SingleThreadedExecutor()
         executor.add_node(node)
         spin_thread = threading.Thread(
@@ -603,7 +1024,8 @@ def _run_ros(
         )
         spin_thread.start()
         node.get_logger().info(
-            f'Subscribing to {args.camera} {node.transport} image topic: '
+            f'Subscribing to {topic_key} {node.transport} image topic '
+            f'for {args.camera} storage: '
             f'{node.topic}'
         )
         window = f'the_calibrator {args.camera} intrinsic'
@@ -624,6 +1046,7 @@ def _run_ros(
             'capture_gate': CaptureGateResult(
                 False, 'press space for full-resolution capture'
             ),
+            'review_index': None,
         }
         preview_lock = threading.Lock()
         preview_state = {'result': None, 'error': None}
@@ -645,6 +1068,28 @@ def _run_ros(
             on_preview,
             on_preview_error,
         )
+        solve_lock = threading.Lock()
+        solve_state = {'result': None, 'error': None, 'revision': -1}
+
+        def on_solve(result: ProvisionalSolve) -> None:
+            with solve_lock:
+                solve_state['result'] = result
+                solve_state['error'] = None
+                solve_state['revision'] = result.revision
+
+        def on_solve_error(revision: int, exc: Exception) -> None:
+            with solve_lock:
+                solve_state['result'] = None
+                solve_state['error'] = str(exc)
+                solve_state['revision'] = revision
+
+        provisional_solver = ProvisionalSolver(
+            board,
+            configs.calibration.get('intrinsic', {}),
+            args.target == 'charuco',
+            on_solve,
+            on_solve_error,
+        )
         current_frame = None
         displayed_sequence = -1
         next_preview_at = 0.0
@@ -653,7 +1098,7 @@ def _run_ros(
         next_display_at = time.monotonic()
     except Exception:
         _shutdown_intrinsic_runtime(
-            preview_worker, executor, spin_thread, node
+            provisional_solver, preview_worker, executor, spin_thread, node
         )
         raise
     try:
@@ -692,8 +1137,7 @@ def _run_ros(
                     lineType=cv2.LINE_AA,
                 )
                 cv2.imshow(window, waiting)
-                raw_key = cv2.waitKey(1)
-                key = -1 if raw_key < 0 else raw_key & 0xFF
+                key = cv2.waitKeyEx(1)
                 if key in (27, ord('q')):
                     return 0
                 next_display_at = _wait_for_next_display(
@@ -704,6 +1148,17 @@ def _run_ros(
             with preview_lock:
                 preview_result = preview_state['result']
                 preview_error = preview_state['error']
+            with solve_lock:
+                provisional_result = solve_state['result']
+                provisional_error = solve_state['error']
+                provisional_revision = solve_state['revision']
+            if (
+                provisional_result is not None
+                and provisional_result.revision != session.revision
+            ):
+                provisional_result = None
+            if provisional_revision != session.revision:
+                provisional_error = None
             flash_active = (
                 now < float(capture_flash.get('until', 0.0))
                 and capture_flash.get('frame') is not None
@@ -750,7 +1205,11 @@ def _run_ros(
                 if flash_active else preview_lag
             )
             display_frame = _display_frame(
-                live_display_frame, capture_flash
+                live_display_frame,
+                capture_flash,
+                session,
+                display_state.get('review_index'),
+                provisional_result,
             )
             measured_display_fps = display_rate.tick(now)
             cv2.imshow(window, _overlay(
@@ -768,9 +1227,10 @@ def _run_ros(
                 measured_display_fps,
                 shown_preview_lag,
                 preview_error,
+                provisional_result,
+                provisional_error,
             ))
-            raw_key = cv2.waitKey(1)
-            key = -1 if raw_key < 0 else raw_key & 0xFF
+            key = cv2.waitKeyEx(1)
             done = _handle_key(
                 args,
                 configs,
@@ -784,6 +1244,7 @@ def _run_ros(
                 key_state,
                 capture_flash,
                 display_state,
+                provisional_solver,
             )
             if (
                 key in (ord(' '), ord('c'), 13)
@@ -806,17 +1267,20 @@ def _run_ros(
         return 0
     finally:
         _shutdown_intrinsic_runtime(
-            preview_worker, executor, spin_thread, node
+            provisional_solver, preview_worker, executor, spin_thread, node
         )
 
 
 def _shutdown_intrinsic_runtime(
+    provisional_solver,
     preview_worker,
     executor,
     spin_thread,
     node,
 ) -> None:
     """Release only the worker, executor, node, and windows owned here."""
+    if provisional_solver is not None:
+        provisional_solver.stop()
     if preview_worker is not None:
         preview_worker.stop(timeout=5.0)
     cv2.destroyAllWindows()

@@ -9,6 +9,7 @@ try:
     import rclpy
     from rclpy.executors import SingleThreadedExecutor
     from rclpy.node import Node
+    from rclpy.qos import qos_profile_sensor_data
     from sensor_msgs.msg import Image
 
     from the_calibrator.ros.projection_publisher import ProjectionPublisher
@@ -30,7 +31,7 @@ def test_projection_publisher_emits_bgr_image_topic():
         Image,
         '/the_calibrator/test_projection',
         received.append,
-        10,
+        qos_profile_sensor_data,
     )
     executor = SingleThreadedExecutor()
     executor.add_node(node)

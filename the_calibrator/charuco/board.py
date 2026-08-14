@@ -6,6 +6,7 @@ from dataclasses import dataclass
 from typing import Any
 
 import cv2
+import numpy as np
 
 
 @dataclass(frozen=True)
@@ -70,3 +71,14 @@ def create_board(board_config: CharucoBoardConfig) -> object:
         board_config.marker_length_m,
         aruco_dict,
     )
+
+
+def board_corners(board: object) -> np.ndarray:
+    """Return metric corners across old and new OpenCV board APIs."""
+    getter = getattr(board, 'getChessboardCorners', None)
+    if getter is not None:
+        return np.asarray(getter())
+    corners = getattr(board, 'chessboardCorners', None)
+    if corners is None:
+        raise ValueError('Calibration board does not expose metric corners')
+    return np.asarray(corners)

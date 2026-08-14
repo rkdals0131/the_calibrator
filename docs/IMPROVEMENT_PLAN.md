@@ -138,6 +138,9 @@
 
 - [x] solve 직후 observed/projected correspondence, ID, 선, residual label을 이미지와 표로 표시합니다.
 - [x] quality verdict와 inlier 통계를 같은 review에 표시합니다.
+- [x] 샷별 캡처 이미지를 세션 메모리에 보관하고 해당 샷의 대응점만 리뷰에 표시합니다.
+- [x] 샘플 추가·undo 때 자동 재solve한 mean/p95와 합격 여부를 라이브 표시합니다.
+- [x] 셀별 대응점 수·평균 residual 히트맵을 리뷰와 run-local debug PNG로 제공합니다.
 - [ ] 방금 sample의 전체 cloud projection까지 review 창에 합성하지는 않습니다. 전체 cloud는 별도 `projection_debugger`에서 확인합니다.
 
 ### 3.3 LiDAR picker/세션 사용성 — 대부분 완료
@@ -145,8 +148,8 @@
 - [x] reflectivity/intensity 색상 표시
 - [x] 이미지/Cloud 번호별 rainbow 색과 marker
 - [x] ID/u,v/x,y,z/residual 표
-- [x] x/y/z ROI CLI/launch 옵션
-- [x] legacy YAML/CSV를 포함한 correspondence resume
+- [x] x/y/z ROI CLI 옵션
+- [x] legacy YAML/CSV를 포함한 correspondence resume. 원본 샷이 없으므로 리뷰에서는 별도 안내 페이지로 구분합니다.
 - [ ] picker에서 임의 기존 점을 직접 선택해 수정하는 편집 UI는 없습니다. 현재는 review의 최악점 삭제와 재캡처를 사용합니다.
 
 ### 3.4 시간 동기 정책 — 완료
@@ -192,13 +195,13 @@
 
 ### 4.3 `calib_home` — 상태 중심 단일 진입점
 
-- [x] Rich 대시보드가 환경과 중립 `camera` intrinsic 상태를 읽기 전용으로 표시합니다.
+- [x] Rich 대시보드가 좌/우 intrinsic/extrinsic과 장치·토픽 상태를 읽기 전용으로 표시합니다.
 - [x] HMI에서 left/right 역할 대신 capture 가능한 `/dev/videoN` 포트를 표시합니다.
 - [x] 9×10 squares checkerboard와 기존 ChArUco를 선택할 수 있습니다.
-- [x] `intrinsic_bringup.launch.py`가 단일 `usb_cam` launch를 include해 한 명령으로 실행됩니다.
+- [x] `calib_home`이 단일 `usb_cam_node_exe`와 `intrinsic_calibrator`를 직접 소유 실행합니다.
 - [x] Enter 추천 실행과 인트린직/익스트린직, `V`/`D`/`H`/`R`/`Q` 메뉴를 지원합니다.
-- [x] 품질 리포트는 `camera` accepted intrinsic의 RMS, per-view 통계, std, coverage를 표시합니다.
-- [x] 익스트린직 메뉴는 사용자가 left/right를 고르고 기존 accepted intrinsic을 사용합니다.
+- [x] 품질 리포트는 left/right accepted intrinsic의 RMS, per-view 통계, std, coverage를 표시합니다.
+- [x] 익스트린직 메뉴는 left/right와 장치를 수동 선택하고, 기존 image publisher와 accepted intrinsic/LiDAR를 점검한 뒤 카메라 드라이버와 console script를 세션 수명으로 실행합니다.
 - [ ] stereo와 projection은 HMI에서 노출하지 않습니다.
 
 ## 5. P2 구조와 범용성

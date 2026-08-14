@@ -13,6 +13,11 @@ FONT_DIR_CANDIDATES = (
     '/usr/share/fonts',
 )
 
+# OpenCV returns backend-specific extended codes for navigation keys.
+LEFT_ARROW_KEYS = {0xFF51, 0x250000, 0x01000012}
+RIGHT_ARROW_KEYS = {0xFF53, 0x270000, 0x01000014}
+DELETE_KEYS = {0x7F, 0xFFFF, 0x2E0000, 0x01000007}
+
 
 def _configure_qt_fonts() -> None:
     """Point OpenCV Qt at an existing font directory when one is available."""
@@ -35,6 +40,10 @@ _configure_qt_fonts()
 import numpy as np  # noqa: E402
 import rclpy  # noqa: E402
 
+from the_calibrator.calibration.diagnostics import (  # noqa: E402
+    correspondence_residual_heatmap,
+    render_correspondence_residual_heatmap,
+)
 from the_calibrator.calibration.extrinsic import (  # noqa: E402
     Correspondence,
     correspondence_from_dict,
@@ -216,6 +225,18 @@ def _quality_thresholds(calibration_config: dict) -> QualityThresholds:
     )
 
 
+def _minimum_correspondences(
+    args: argparse.Namespace,
+    calibration_config: dict,
+) -> int:
+    """Return the configured solve minimum for this invocation."""
+    if args.min_correspondences is not None:
+        return int(args.min_correspondences)
+    return int(
+        calibration_config.get('extrinsic', {}).get('min_correspondences', 6)
+    )
+
+
 def _prepare_solution(
     args: argparse.Namespace,
     sensors_config: dict,
@@ -230,11 +251,7 @@ def _prepare_solution(
     if (camera.width, camera.height) != session.intrinsic_image_size:
         raise ValueError('Session intrinsic size changed during capture')
     extrinsic_config = calibration_config.get('extrinsic', {})
-    minimum = (
-        int(args.min_correspondences)
-        if args.min_correspondences is not None
-        else int(extrinsic_config.get('min_correspondences', 6))
-    )
+    minimum = _minimum_correspondences(args, calibration_config)
     prepared = prepare_extrinsic(
         session.correspondences,
         camera,
@@ -249,31 +266,17 @@ def _prepare_solution(
     return prepared, intrinsic, camera
 
 
-def _review_solution(
+def _draw_correspondence_records(
     image: np.ndarray,
-    camera: CameraModel,
-    session: ExtrinsicSession,
-    prepared: PreparedExtrinsic,
-) -> str:
-    """Show residuals immediately and return accept, retry, or keep-candidate."""
-    solution = prepared.solution
-    observed = np.asarray(
-        [item.image_uv for item in session.correspondences], dtype=np.float64
-    )
-    lidar = np.asarray(
-        [item.lidar_xyz for item in session.correspondences], dtype=np.float64
-    )
-    projected = project_camera_points(
-        solution.transform.transform_points(lidar), camera
-    )
+    records: list[tuple],
+    total_count: int,
+) -> np.ndarray:
+    """Draw only the observed/projected pairs belonging to one shot."""
     overlay = image.copy()
-    print('ID | observed u,v | lidar x,y,z | residual px', flush=True)
-    for item, expected_uv, projected_uv, error in zip(
-        session.correspondences, observed, projected, solution.errors_px
-    ):
+    for item, expected_uv, projected_uv, error in records:
         observed_xy = tuple(np.rint(expected_uv).astype(int))
         projected_xy = tuple(np.rint(projected_uv).astype(int))
-        color = _rainbow_bgr(item.id, max(len(session.correspondences), 1))
+        color = _rainbow_bgr(item.id, max(total_count, 1))
         cv2.circle(overlay, observed_xy, 5, color, 2, lineType=cv2.LINE_AA)
         cv2.drawMarker(
             overlay, projected_xy, color, cv2.MARKER_CROSS, 12, 2,
@@ -285,42 +288,168 @@ def _review_solution(
             (observed_xy[0] + 7, observed_xy[1] - 7),
             cv2.FONT_HERSHEY_SIMPLEX, 0.45, color, 1, cv2.LINE_AA,
         )
+    return overlay
+
+
+def _review_pages(
+    camera: CameraModel,
+    session: ExtrinsicSession,
+    prepared: PreparedExtrinsic,
+) -> list[tuple[str, np.ndarray]]:
+    """Build shot-bound pages, a resume notice, and the session heatmap."""
+    solution = prepared.solution
+    observed = np.asarray(
+        [item.image_uv for item in session.correspondences], dtype=np.float64
+    )
+    lidar = np.asarray(
+        [item.lidar_xyz for item in session.correspondences], dtype=np.float64
+    )
+    projected = project_camera_points(
+        solution.transform.transform_points(lidar), camera
+    )
+    records = list(zip(
+        session.correspondences, observed, projected, solution.errors_px
+    ))
+    record_by_id = {record[0].id: record for record in records}
+    pages: list[tuple[str, np.ndarray]] = []
+    assigned_ids = set()
+    for sample in session.samples:
+        sample_records = [
+            record_by_id[item_id]
+            for item_id in sample.correspondence_ids
+            if item_id in record_by_id
+        ]
+        assigned_ids.update(record[0].id for record in sample_records)
+        image = session.sample_images.get(sample.sample_id)
+        if image is None:
+            page = np.full(
+                (camera.height, camera.width, 3), 32, dtype=np.uint8
+            )
+            cv2.putText(
+                page, 'source image unavailable',
+                (20, camera.height // 2), cv2.FONT_HERSHEY_SIMPLEX,
+                0.8, (190, 190, 190), 2, cv2.LINE_AA,
+            )
+        else:
+            page = _draw_correspondence_records(
+                image, sample_records, len(session.correspondences)
+            )
+        pages.append((
+            f'shot {sample.sample_id} ({len(sample_records)} points)', page
+        ))
+
+    resumed_count = sum(
+        item.id not in assigned_ids for item in session.correspondences
+    )
+    if resumed_count:
+        page = np.full(
+            (camera.height, camera.width, 3), 32, dtype=np.uint8
+        )
+        cv2.putText(
+            page,
+            f'{resumed_count} resumed correspondences participate in solve',
+            (20, camera.height // 2 - 18), cv2.FONT_HERSHEY_SIMPLEX,
+            0.75, (220, 220, 220), 2, cv2.LINE_AA,
+        )
+        cv2.putText(
+            page, 'source images unavailable; no overlay is drawn',
+            (20, camera.height // 2 + 18), cv2.FONT_HERSHEY_SIMPLEX,
+            0.7, (190, 190, 190), 2, cv2.LINE_AA,
+        )
+        pages.append(('resumed points (no source image)', page))
+
+    heatmap = correspondence_residual_heatmap(
+        session.correspondences,
+        solution.errors_px,
+        session.intrinsic_image_size,
+    )
+    pages.append((
+        'coverage/residual heatmap',
+        render_correspondence_residual_heatmap(
+            heatmap, session.intrinsic_image_size
+        ),
+    ))
+    return pages
+
+
+def _review_solution(
+    camera: CameraModel,
+    session: ExtrinsicSession,
+    prepared: PreparedExtrinsic,
+) -> str:
+    """Review each captured shot and return accept, retry, or keep-candidate."""
+    solution = prepared.solution
+    print('ID | observed u,v | lidar x,y,z | residual px', flush=True)
+    for item, error in zip(session.correspondences, solution.errors_px):
         print(
-            f'{item.id:2d} | {expected_uv[0]:7.1f},{expected_uv[1]:7.1f} | '
+            f'{item.id:2d} | {item.image_uv[0]:7.1f},{item.image_uv[1]:7.1f} | '
             f'{item.lidar_xyz[0]:7.3f},{item.lidar_xyz[1]:7.3f},'
             f'{item.lidar_xyz[2]:7.3f} | {error:7.2f}',
             flush=True,
         )
     quality = solution.quality
     verdict = 'PASS' if prepared.passes_quality else 'REJECTED'
-    lines = [
+    summary = [
         f'{verdict}: mean {quality.mean_error_px:.2f}px  '
         f'p95 {quality.p95_error_px:.2f}px  max {quality.max_error_px:.2f}px',
         f'inliers {quality.inlier_count}/{quality.total_count} '
         f'({quality.inlier_ratio:.0%})',
-        'a: accept+promote  x: delete worst+resolve  q: keep candidate',
     ]
     if prepared.rejection_reasons:
-        lines.append('; '.join(prepared.rejection_reasons))
-    for index, line in enumerate(lines):
-        cv2.putText(
-            overlay, line, (12, 28 + index * 24), cv2.FONT_HERSHEY_SIMPLEX,
-            0.6, (0, 255, 0) if prepared.passes_quality else (0, 0, 255),
-            2, cv2.LINE_AA,
+        summary.append('; '.join(prepared.rejection_reasons))
+    pages = _review_pages(camera, session, prepared)
+
+    def render_page(index: int) -> np.ndarray:
+        label, page = pages[index]
+        overlay = page.copy()
+        lines = [
+            f'page {index + 1}/{len(pages)}: {label}',
+            *summary,
+            '<-/->: previous/next  a: accept  Del: delete global worst  '
+            'q: candidate',
+        ]
+        panel_height = min(18 + len(lines) * 24, overlay.shape[0])
+        if label == 'coverage/residual heatmap':
+            content = cv2.resize(
+                overlay,
+                (overlay.shape[1], overlay.shape[0] - panel_height),
+                interpolation=cv2.INTER_AREA,
+            )
+            overlay[:] = 0
+            overlay[panel_height:] = content
+        panel = overlay[:panel_height].copy()
+        overlay[:panel_height] = cv2.addWeighted(
+            panel, 0.35, np.zeros_like(panel), 0.65, 0.0
         )
+        color = (0, 255, 0) if prepared.passes_quality else (0, 0, 255)
+        for line_index, line in enumerate(lines):
+            cv2.putText(
+                overlay, line, (12, 28 + line_index * 24),
+                cv2.FONT_HERSHEY_SIMPLEX, 0.58, color, 2,
+                cv2.LINE_AA,
+            )
+        return overlay
+
+    page_index = 0
     window = 'Extrinsic solve review'
     cv2.namedWindow(window, cv2.WINDOW_NORMAL)
-    cv2.imshow(window, overlay)
+    cv2.imshow(window, render_page(page_index))
     try:
         while True:
-            key = cv2.waitKey(20) & 0xFF
-            if key == ord('a') and prepared.passes_quality:
+            key = cv2.waitKeyEx(20)
+            if key in RIGHT_ARROW_KEYS:
+                page_index = (page_index + 1) % len(pages)
+                cv2.imshow(window, render_page(page_index))
+            elif key in LEFT_ARROW_KEYS:
+                page_index = (page_index - 1) % len(pages)
+                cv2.imshow(window, render_page(page_index))
+            elif key == ord('a') and prepared.passes_quality:
                 return 'accept'
-            if key == ord('x'):
+            elif key in DELETE_KEYS:
                 worst = int(np.argmax(solution.errors_px))
                 session.remove_correspondence(session.correspondences[worst].id)
                 return 'retry'
-            if key in (27, ord('q'), 13):
+            elif key in (27, ord('q'), 13):
                 return 'candidate'
     finally:
         cv2.destroyWindow(window)
@@ -331,14 +460,13 @@ def _solve_review_publish(
     sensors_config: dict,
     calibration_config: dict,
     session: ExtrinsicSession,
-    image: np.ndarray,
 ) -> Path:
     """Solve in memory, review visually, then publish one immutable outcome."""
     while True:
         prepared, intrinsic, camera = _prepare_solution(
             args, sensors_config, calibration_config, session
         )
-        action = _review_solution(image, camera, session, prepared)
+        action = _review_solution(camera, session, prepared)
         if action == 'retry':
             continue
         return _publish_solution(
@@ -351,18 +479,71 @@ def _solve_review_publish(
         )
 
 
-def _overlay(image: np.ndarray, camera: str, correspondence_count: int) -> np.ndarray:
-    """Draw live extrinsic capture instructions."""
+def _live_quality_snapshot(
+    args: argparse.Namespace,
+    sensors_config: dict,
+    calibration_config: dict,
+    session: ExtrinsicSession,
+) -> tuple[PreparedExtrinsic | None, str | None]:
+    """Re-solve after a sample mutation without interrupting capture on failure."""
+    minimum = _minimum_correspondences(args, calibration_config)
+    if len(session.correspondences) < minimum:
+        return None, None
+    try:
+        prepared, _intrinsic, _camera = _prepare_solution(
+            args, sensors_config, calibration_config, session
+        )
+        return prepared, None
+    except Exception as exc:
+        return None, str(exc).replace('\n', ' ')
+
+
+def _overlay(
+    image: np.ndarray,
+    camera: str,
+    correspondence_count: int,
+    minimum: int,
+    live_quality: PreparedExtrinsic | None,
+    solve_error: str | None,
+) -> np.ndarray:
+    """Draw live capture instructions and the most recent solve quality."""
     output = image.copy()
+    if correspondence_count < minimum:
+        quality_line = (
+            f'quality: waiting for {minimum - correspondence_count} more '
+            f'correspondences ({correspondence_count}/{minimum})'
+        )
+        quality_color = (0, 255, 255)
+    elif live_quality is not None:
+        quality = live_quality.solution.quality
+        verdict = 'PASS' if live_quality.passes_quality else 'REJECTED'
+        quality_line = (
+            f'{verdict}: mean {quality.mean_error_px:.2f}px  '
+            f'p95 {quality.p95_error_px:.2f}px  '
+            f'inliers {quality.inlier_count}/{quality.total_count}'
+        )
+        quality_color = (
+            (0, 255, 0) if live_quality.passes_quality else (0, 0, 255)
+        )
+    else:
+        quality_line = f'solve failed: {(solve_error or "unknown error")[:100]}'
+        quality_color = (0, 0, 255)
     lines = [
-        f'{camera} extrinsic: live preview',
-        f'correspondences: {correspondence_count}',
-        'space/c: capture+pick  u: undo sample  s: solve/review  q/esc: quit',
+        (f'{camera} extrinsic: live preview', (0, 255, 0)),
+        (f'correspondences: {correspondence_count}', (0, 255, 0)),
+        (quality_line, quality_color),
+        (
+            'space/c: capture+pick  u: undo sample  '
+            's: solve/review  q/esc: quit',
+            (0, 255, 0),
+        ),
     ]
-    for idx, line in enumerate(lines):
-        cv2.putText(output, line, (12, 28 + idx * 24),
-                    cv2.FONT_HERSHEY_SIMPLEX, 0.65, (0, 255, 0), 2,
-                    lineType=cv2.LINE_AA)
+    for idx, (line, color) in enumerate(lines):
+        cv2.putText(
+            output, line, (12, 28 + idx * 24),
+            cv2.FONT_HERSHEY_SIMPLEX, 0.65, color, 2,
+            lineType=cv2.LINE_AA,
+        )
     return output
 
 
@@ -449,19 +630,30 @@ def _run_capture_loop(
     cv2.namedWindow(window, cv2.WINDOW_NORMAL)
     cached_display = None
     cached_redraw_key = None
-    latest_capture_image = None
+    minimum = _minimum_correspondences(args, calibration_config)
+    live_quality, solve_error = _live_quality_snapshot(
+        args, sensors_config, calibration_config, session
+    )
+    quality_revision = 0
     while rclpy.ok():
         preview = source.poll_preview()
         if preview is not None:
             frame, stamp = preview
-            redraw_key = (stamp, len(session.correspondences))
+            redraw_key = (
+                stamp, len(session.correspondences), quality_revision
+            )
             if (
                 cached_display is None
                 or stamp is None
                 or cached_redraw_key != redraw_key
             ):
                 cached_display = _overlay(
-                    frame, args.camera, len(session.correspondences)
+                    frame,
+                    args.camera,
+                    len(session.correspondences),
+                    minimum,
+                    live_quality,
+                    solve_error,
                 )
                 cached_redraw_key = redraw_key
             cv2.imshow(window, cached_display)
@@ -470,21 +662,25 @@ def _run_capture_loop(
             return 0
         if key == ord('s'):
             try:
-                if latest_capture_image is None:
-                    raise ValueError(
-                        'Capture at least one complete sample before solve'
-                    )
                 path = _solve_review_publish(
                     args, sensors_config, calibration_config,
-                    session, latest_capture_image,
+                    session,
                 )
                 log.info(f'Extrinsic run saved to {path.parent}')
             except Exception as exc:
                 log.error(str(exc))
+            live_quality, solve_error = _live_quality_snapshot(
+                args, sensors_config, calibration_config, session
+            )
+            quality_revision += 1
             continue
         if key == ord('u'):
             removed = session.undo_last_sample()
             log.info(f'Undo removed {removed} correspondences')
+            live_quality, solve_error = _live_quality_snapshot(
+                args, sensors_config, calibration_config, session
+            )
+            quality_revision += 1
             continue
         if key not in (ord(' '), ord('c'), 13):
             continue
@@ -522,12 +718,16 @@ def _run_capture_loop(
                 cloud_frame=cloud.frame_id,
                 image_stamp_sec=image_stamp_sec,
                 cloud_stamp_sec=cloud.stamp_sec,
+                image=image,
             )
         except ValueError as exc:
             log.warn(str(exc))
             continue
-        latest_capture_image = image.copy()
         log.info(f'Added {len(new_items)} correspondences')
+        live_quality, solve_error = _live_quality_snapshot(
+            args, sensors_config, calibration_config, session
+        )
+        quality_revision += 1
     return 0
 
 

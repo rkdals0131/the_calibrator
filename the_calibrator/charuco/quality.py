@@ -8,8 +8,9 @@ from typing import Any
 import cv2
 import numpy as np
 
-from the_calibrator.charuco.detector import CharucoDetection
 from the_calibrator.calibration.image_quality import laplacian_variance, to_gray
+from the_calibrator.charuco.board import board_corners
+from the_calibrator.charuco.detector import CharucoDetection
 
 
 @dataclass(frozen=True)
@@ -102,8 +103,8 @@ def evaluate_capture(
             count,
         )
 
-    board_corners = np.asarray(board.getChessboardCorners())
-    if np.any(ids < 0) or np.any(ids >= len(board_corners)):
+    board_points = np.asarray(board_corners(board))
+    if np.any(ids < 0) or np.any(ids >= len(board_points)):
         return CaptureGateResult(False, 'corner id outside board range', count)
     if len(np.unique(ids)) != count:
         return CaptureGateResult(False, 'duplicate corner ids', count)
@@ -171,10 +172,10 @@ def _estimate_pose(
     image_size: tuple[int, int],
 ) -> CharucoPose | None:
     """Estimate approximate board pose without requiring solved intrinsics."""
-    board_corners = np.asarray(
-        board.getChessboardCorners(), dtype=np.float32
+    board_points = np.asarray(
+        board_corners(board), dtype=np.float32
     ).reshape(-1, 3)
-    object_points = board_corners[ids].reshape(-1, 1, 3)
+    object_points = board_points[ids].reshape(-1, 1, 3)
     image_points = corners.astype(np.float32).reshape(-1, 1, 2)
     width, height = image_size
     focal = float(max(width, height))
@@ -248,6 +249,6 @@ def _ids_collinear(board: object, ids: np.ndarray) -> bool:
         return bool(board.checkCharucoCornersCollinear(
             np.asarray(ids, dtype=np.int32).reshape(-1, 1)
         ))
-    board_corners = np.asarray(board.getChessboardCorners(), dtype=np.float64)
-    points = board_corners[ids, :2]
+    board_points = np.asarray(board_corners(board), dtype=np.float64)
+    points = board_points[ids, :2]
     return np.linalg.matrix_rank(points - points.mean(axis=0)) < 2

@@ -10,6 +10,7 @@ import cv2
 import numpy as np
 
 from the_calibrator.calibration.projection import CameraModel
+from the_calibrator.charuco.board import board_corners
 
 
 @dataclass(frozen=True)
@@ -124,7 +125,7 @@ def solve_stereo_charuco(
     if right_camera.distortion_model != 'plumb_bob':
         raise ValueError('Right intrinsic must use the plumb_bob distortion model')
 
-    board_points = np.asarray(board.getChessboardCorners(), dtype=np.float32)
+    board_points = np.asarray(board_corners(board), dtype=np.float32)
     matched = [
         _matched_view(view, board_points, min_common_corners) for view in views
     ]

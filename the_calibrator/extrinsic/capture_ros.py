@@ -69,7 +69,12 @@ class ExtrinsicCaptureNode(Node):
 class OneShotSyncNode(Node):
     """Synchronize the selected camera with LiDAR for one capture."""
 
-    def __init__(self, sensors_config: dict, camera: str) -> None:
+    def __init__(
+        self,
+        sensors_config: dict,
+        camera: str,
+        lidar_topic: str | None = None,
+    ) -> None:
         """Subscribe to the selected image and cloud until one pair arrives."""
         super().__init__('the_calibrator_extrinsic_sync')
         self.latest_sync: RawSyncSample | None = None
@@ -80,7 +85,10 @@ class OneShotSyncNode(Node):
         )
         msg_type = CompressedImage if transport == 'compressed' else Image
         image_cfg = images.get(camera, {})
-        lidar_topic = lidar.get('points_topic', '/ouster/points')
+        selected_lidar_topic = (
+            str(lidar_topic)
+            if lidar_topic else str(lidar.get('points_topic', '/ouster/points'))
+        )
         self.image_sub = message_filters.Subscriber(
             self,
             msg_type,
@@ -90,7 +98,7 @@ class OneShotSyncNode(Node):
         self.cloud_sub = message_filters.Subscriber(
             self,
             PointCloud2,
-            lidar_topic,
+            selected_lidar_topic,
             qos_profile=qos_profile(lidar.get('qos', {})),
         )
         sync = sensors_config.get('sync', {})
@@ -125,9 +133,10 @@ def wait_for_synced_sample(
     sensors_config: dict,
     camera: str,
     timeout_sec: float,
+    lidar_topic: str | None = None,
 ):
     """Wait for one selected-camera/cloud pair and decode it once."""
-    node = OneShotSyncNode(sensors_config, camera)
+    node = OneShotSyncNode(sensors_config, camera, lidar_topic=lidar_topic)
     try:
         deadline = time.monotonic() + timeout_sec
         while rclpy.ok() and time.monotonic() < deadline:

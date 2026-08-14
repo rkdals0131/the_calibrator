@@ -1,5 +1,7 @@
 """Tests for projection debug image helpers."""
 
+from copy import deepcopy
+
 import numpy as np
 import pytest
 
@@ -7,14 +9,22 @@ try:
     from the_calibrator.calibration.projection import CameraModel, Transform
     from the_calibrator.tools.projection_debugger import (
         _parse_args,
-        _depth_colors,
+        _intensity_colors,
         _draw_debug_overlay,
         _draw_projected_pixels,
         _project_debug_points,
         _sample_points,
         _scale_camera_model,
+        _y_colors,
         ProjectionDebugNode,
     )
+    from the_calibrator.tools.projection_diagnostic import (
+        _persist_snapshot,
+        analyze_snapshot,
+        load_snapshot,
+        render_baseline_artifacts,
+    )
+    from the_calibrator.storage.yaml_io import read_yaml
 except ModuleNotFoundError as exc:  # pragma: no cover - only without ROS env
     if exc.name not in {'rclpy', 'message_filters', 'sensor_msgs', 'cv_bridge'}:
         raise
@@ -33,11 +43,83 @@ def test_projection_debugger_scales_intrinsics_to_live_image_size():
     )
 
 
+def test_projection_diagnostic_persists_only_baseline_snapshot(tmp_path):
+    """Stored diagnostics remain reproducible and never contain tuned K/D."""
+    camera = CameraModel.from_values(
+        800, 600, 700.0, 700.0, 400.0, 300.0,
+        [-0.1, 0.02, 0.001, -0.001, 0.0],
+    )
+    transform = Transform.identity()
+    transform_matrix = np.eye(4)
+    points = np.array([
+        [0.0, 0.0, 5.0],
+        [1.0, 0.0, 5.0],
+        [0.0, 0.0, -1.0],
+    ])
+    directory = tmp_path / 'diagnostics' / 'session_left'
+    metadata = {
+        'kind': 'projection_diagnostic_snapshot',
+        'camera': 'left',
+        'image': {
+            'artifact': 'image.png',
+            'topic': '/camera',
+            'transport': 'raw',
+            'encoding': 'bgr8',
+            'frame_id': transform.target_frame,
+            'stamp_sec': 10.0,
+            'size': [800, 600],
+        },
+        'cloud': {
+            'artifact': 'cloud.npz',
+            'topic': '/ouster/points',
+            'frame_id': transform.source_frame,
+            'stamp_sec': 9.99,
+            'point_count': len(points),
+            'fields': ['ring'],
+        },
+        'stamp_delta_sec': 0.01,
+        'camera_matrix': camera.camera_matrix.tolist(),
+        'distortion_coefficients': camera.distortion.reshape(-1).tolist(),
+        'distortion_model': camera.distortion_model,
+        'T_camera_optical_from_lidar': transform_matrix.tolist(),
+        'source_frame': transform.source_frame,
+        'target_frame': transform.target_frame,
+        'extrinsic_run_id': 'extrinsic-run',
+        'intrinsic_run_id': 'intrinsic-run',
+        'intrinsic_path': '',
+        'extrinsic_path': '',
+        'warning': '',
+        'deskew_applied': False,
+    }
+    _persist_snapshot(
+        directory,
+        np.full((600, 800, 3), 20, dtype=np.uint8),
+        points,
+        {'ring': np.array([0, 0, 1])},
+        metadata,
+        render_baseline=True,
+    )
+    snapshot = load_snapshot(directory)
+    analysis = analyze_snapshot(snapshot)
+    render_baseline_artifacts(snapshot)
+
+    assert analysis['stats']['total_points'] == 3
+    assert analysis['stats']['projectable_points'] == 2
+    assert (directory / 'baseline' / 'ring_topology.png').is_file()
+    report = read_yaml(directory / 'report.yaml')
+    assert report['baseline_only'] is True
+    stored = read_yaml(directory / 'snapshot.yaml')
+    assert stored['distortion_coefficients'] == metadata[
+        'distortion_coefficients'
+    ]
+    assert 'override' not in stored
+
+
 def test_projection_debugger_projects_center_point_with_distortion_path():
     """Projection debug path uses OpenCV projection and keeps visible points."""
     camera = CameraModel.from_values(1600, 1200, 800.0, 800.0, 800.0, 600.0)
     points = np.array([[0.0, 0.0, 4.0], [0.0, 0.0, -1.0]])
-    uv, depth = _project_debug_points(
+    uv, depth, source_indices = _project_debug_points(
         points,
         camera,
         Transform.identity(),
@@ -45,6 +127,7 @@ def test_projection_debugger_projects_center_point_with_distortion_path():
     )
     np.testing.assert_allclose(uv, [[800.0, 600.0]])
     np.testing.assert_allclose(depth, [4.0])
+    np.testing.assert_array_equal(source_indices, [0])
 
 
 def test_projection_debugger_orders_projected_points_far_to_near():
@@ -52,7 +135,7 @@ def test_projection_debugger_orders_projected_points_far_to_near():
     camera = CameraModel.from_values(1600, 1200, 800.0, 800.0, 800.0, 600.0)
     # Three points on the same optical ray, supplied nearest first.
     points = np.array([[0.0, 0.0, 2.0], [0.0, 0.0, 8.0], [0.0, 0.0, 5.0]])
-    uv, depth = _project_debug_points(
+    uv, depth, source_indices = _project_debug_points(
         points,
         camera,
         Transform.identity(),
@@ -60,6 +143,7 @@ def test_projection_debugger_orders_projected_points_far_to_near():
     )
     np.testing.assert_allclose(depth, [8.0, 5.0, 2.0])
     np.testing.assert_allclose(uv, [[800.0, 600.0]] * 3)
+    np.testing.assert_array_equal(source_indices, [1, 2, 0])
 
 
 def test_projection_debugger_colors_the_nearest_point_last():
@@ -69,29 +153,50 @@ def test_projection_debugger_colors_the_nearest_point_last():
     overlay, count = _draw_debug_overlay(
         image,
         np.array([[0.0, 0.0, 25.0], [0.0, 0.0, 1.0]]),
+        np.array([400.0, 1.0]),
         camera,
         Transform.identity(),
         min_depth_m=0.2,
         point_radius_px=1,
-        color_max_depth_m=30.0,
     )
     assert count == 2
-    near_color = _depth_colors(np.array([1.0]), 0.2, 30.0).reshape(3)
+    near_color = _intensity_colors(np.array([1.0])).reshape(3)
     np.testing.assert_array_equal(overlay[600, 800], near_color)
 
 
-def test_projection_debugger_depth_colors_use_a_fixed_range():
-    """Identical depths map to identical colors regardless of the other points."""
-    lonely = _depth_colors(np.array([10.0]), 0.2, 30.0).reshape(3)
-    crowded = _depth_colors(
-        np.array([0.5, 10.0, 29.0]), 0.2, 30.0
+def test_projection_debugger_intensity_colors_use_a_fixed_range():
+    """Identical intensities map identically regardless of the other points."""
+    lonely = _intensity_colors(np.array([100.0])).reshape(3)
+    crowded = _intensity_colors(
+        np.array([1.0, 100.0, 400.0])
     ).reshape(-1, 3)[1]
     np.testing.assert_array_equal(lonely, crowded)
-    # Out-of-range depths clamp instead of rescaling the palette.
+    # Out-of-range intensity clamps instead of rescaling the palette.
     np.testing.assert_array_equal(
-        _depth_colors(np.array([500.0]), 0.2, 30.0),
-        _depth_colors(np.array([30.0]), 0.2, 30.0),
+        _intensity_colors(np.array([500.0])),
+        _intensity_colors(np.array([400.0])),
     )
+
+
+def test_projection_debugger_y_colors_run_red_to_violet_and_clamp():
+    """Y min/max produce an unambiguous red-to-violet fixed rainbow."""
+    colors = _y_colors(np.array([-20.0, -10.0, 10.0, 20.0]), -10.0, 10.0)
+    np.testing.assert_array_equal(colors[0], colors[1])
+    np.testing.assert_array_equal(colors[2], colors[3])
+    np.testing.assert_array_equal(colors[1, 0], [0, 0, 255])
+    assert colors[2, 0, 0] > colors[2, 0, 2] > colors[2, 0, 1]
+
+
+def test_projection_debugger_parses_y_transformer_bounds():
+    """The direct CLI accepts the same Y color contract as debug.launch.py."""
+    args = _parse_args([
+        '--color-transformer', 'Y',
+        '--y-min-value', '-5.5',
+        '--y-max-value', '6.5',
+    ])
+    assert args.color_transformer == 'Y'
+    assert args.y_min_value == -5.5
+    assert args.y_max_value == 6.5
 
 
 def test_projection_debugger_samples_points_deterministically():
@@ -108,6 +213,7 @@ def test_projection_debugger_draws_visible_points():
     overlay, count = _draw_debug_overlay(
         image,
         np.array([[0.0, 0.0, 4.0]]),
+        np.array([200.0]),
         camera,
         Transform.identity(),
         min_depth_m=0.2,
@@ -126,8 +232,8 @@ def test_projection_debugger_draws_larger_projected_pixels():
     assert np.count_nonzero(image[8:13, 8:13]) > 2
 
 
-def test_debugger_loads_bound_intrinsic_and_rejects_stale_chain(tmp_path):
-    """The consumer follows the extrinsic manifest, then enforces latest freshness."""
+def test_debugger_combines_latest_intrinsic_with_existing_extrinsic(tmp_path):
+    """A new intrinsic is used without replacing the accepted transform."""
     from the_calibrator.storage.artifacts import (
         bound_artifact,
         publish_extrinsic_run,
@@ -179,10 +285,16 @@ def test_debugger_loads_bound_intrinsic_and_rejects_stale_chain(tmp_path):
     assert transform.source_frame == 'os_lidar'
     assert warning == ''
 
-    changed = dict(intrinsic_data)
+    changed = deepcopy(intrinsic_data)
     changed['calibration_rms_px'] = 0.3
+    changed['camera_matrix']['data'][0] = 510.0
     publish_intrinsic_run(
         tmp_path, camera='left', intrinsic_data=changed, status='accepted'
     )
-    with pytest.raises(ValueError, match='STALE'):
-        ProjectionDebugNode._load_calibration_bundle(object(), args, sensors)
+    camera, transform, warning = ProjectionDebugNode._load_calibration_bundle(
+        object(), args, sensors
+    )
+    assert camera.camera_matrix[0, 0] == 510.0
+    np.testing.assert_allclose(transform.rotation, np.eye(3))
+    np.testing.assert_allclose(transform.translation, np.zeros(3))
+    assert warning == ''

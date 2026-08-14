@@ -10,11 +10,11 @@ from rclpy.node import Node
 from sensor_msgs.msg import CompressedImage, Image
 
 from the_calibrator.config.loader import configured_image_topic
-from the_calibrator.ros.latest_frame import CapturedFrame, RateMeter
 from the_calibrator.ros.image_subscriber import (
     decode_compressed_image,
     decode_raw_image,
 )
+from the_calibrator.ros.latest_frame import CapturedFrame, RateMeter
 from the_calibrator.ros.qos import qos_profile
 
 

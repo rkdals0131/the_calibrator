@@ -4,6 +4,7 @@ import cv2
 import numpy as np
 
 from the_calibrator.calibration.diagnostics import (
+    correspondence_residual_heatmap,
     extrinsic_debug_artifacts,
     intrinsic_debug_artifacts,
     intrinsic_std_summary,
@@ -14,12 +15,17 @@ from the_calibrator.calibration.diagnostics import (
     render_undistort_preview,
     reprojection_stats,
 )
+from the_calibrator.calibration.extrinsic import Correspondence
 from the_calibrator.calibration.intrinsic import (
     calibrate_charuco_pinhole,
     corner_coverage_heatmap,
 )
 from the_calibrator.calibration.projection import CameraModel
-from the_calibrator.charuco.board import CharucoBoardConfig, create_board
+from the_calibrator.charuco.board import (
+    board_corners,
+    CharucoBoardConfig,
+    create_board,
+)
 from the_calibrator.storage.artifacts import (
     bound_artifact,
     publish_extrinsic_run,
@@ -40,7 +46,7 @@ def _board():
 
 def _synthetic_views(board, pose_count=5):
     """Project the full board through a known pinhole camera per pose."""
-    object_points = np.asarray(board.getChessboardCorners(), dtype=np.float32)
+    object_points = np.asarray(board_corners(board), dtype=np.float32)
     ids = np.arange(len(object_points), dtype=np.int32).reshape(-1, 1)
     camera = CameraModel.from_values(800, 600, 700.0, 700.0, 400.0, 300.0)
     poses = [
@@ -188,6 +194,39 @@ def test_extrinsic_debug_artifacts_flags_ransac_outliers():
     )
     assert decoded is not None
     assert extrinsic_debug_artifacts({'residuals_px': []}) == {}
+
+
+def test_extrinsic_heatmap_marks_coverage_residuals_and_unverified_cells():
+    """Image cells report direct correspondence support and residual summary."""
+    correspondences = [
+        Correspondence(1, (10.0, 10.0), (0.0, 0.0, 1.0)),
+        Correspondence(2, (20.0, 20.0), (0.0, 0.0, 1.0)),
+        Correspondence(3, (80.0, 80.0), (0.0, 0.0, 1.0)),
+    ]
+    heatmap = correspondence_residual_heatmap(
+        correspondences, [1.0, 3.0, 8.0], (100, 100), (2, 2)
+    )
+    assert heatmap['counts'] == [[2, 0], [0, 1]]
+    assert heatmap['mean_residual_px'] == [[2.0, None], [None, 8.0]]
+
+    artifacts = extrinsic_debug_artifacts(
+        {
+            'residuals_px': [1.0, 3.0, 8.0],
+            'inlier_indices': [0, 1],
+            'p95_error_px': 8.0,
+        },
+        correspondences,
+        (100, 100),
+    )
+    assert set(artifacts) == {
+        'debug/residual_chart.png',
+        'debug/correspondence_coverage_residual_heatmap.png',
+    }
+    for payload in artifacts.values():
+        decoded = cv2.imdecode(
+            np.frombuffer(payload, dtype=np.uint8), cv2.IMREAD_COLOR
+        )
+        assert decoded is not None
 
 
 def test_publish_intrinsic_run_writes_debug_images(tmp_path):

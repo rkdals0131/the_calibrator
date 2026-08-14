@@ -37,7 +37,21 @@ intrinsic:
     grid_rows: 6
     target_filled_ratio: 0.80
     min_tilt_span_deg: 20.0
-  save_capture_frames: false
+    angular_sectors: 8
+    required_radius_ratio: 0.90
+    min_distinct_views_per_sector: 2
+  model_selection:
+    candidates: [k3_fixed, k3_free]
+    held_out_folds: 5
+    outer_radius_ratio: 0.75
+    max_held_out_p95_px: 2.0
+    max_outer_p95_px: 2.5
+    max_mapping_spread_p95_px: 5.0
+    prefer_simpler_within_one_standard_error: true
+  physical_validity:
+    require_full_frame_bijective: true
+    min_jacobian_determinant: 1.0e-6
+  save_capture_frames: true
   display:
     show_coverage_hud: true
     target_fps: 30.0
@@ -55,8 +69,10 @@ extrinsic:
 
 projection:
   min_depth_m: 0.2
-  # Fixed depth-to-color range so one color means one distance across frames.
-  color_max_depth_m: 30.0
   debug_topics:
     left: /the_calibrator/projection/left/image
     right: /the_calibrator/projection/right/image
+
+projection_diagnostic:
+  snapshot_subdir: diagnostics
+  sync_timeout_sec: 10.0

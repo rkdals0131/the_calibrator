@@ -6,14 +6,13 @@
 
 이 패키지는 센서 장착 뒤 사람이 실행하는 오프라인 도구 모음입니다. 계산 코어는 OpenCV/NumPy 모듈에 두고, ROS image/cloud capture와 OpenCV/rich/Open3D UI가 이를 호출합니다. 카메라 장치와 V4L2 제어는 camera ROS driver의 책임입니다.
 
-| console script | launch | 입력 | 주 출력 |
-|---|---|---|---|
-| `intrinsic_calibrator` | `intrinsic.launch.py` | selected ROS image | immutable intrinsic run + debug PNG |
-| intrinsic bringup | `intrinsic_bringup.launch.py` | one `/dev/videoN` via included `usb_cam` launch | neutral `camera` intrinsic session |
-| `stereo_calibrator` | `stereo.launch.py` | ROS left+right sync | timestamped stereo YAML |
-| `extrinsic_calibrator` | `extrinsic.launch.py` | selected image+cloud | immutable extrinsic run + debug PNG |
-| `projection_debugger` | `debug.launch.py` | ROS image+cloud sync | debug image topic |
-| `calib_home` | - | config/filesystem/subprocess | rich 대화형 허브 (상태/실행/품질/디버그 이미지) |
+| 진입점 | 입력 | 주 출력 |
+|---|---|---|
+| `calib_home` | config/filesystem/operator selection | 카메라와 intrinsic/extrinsic 콘솔 스크립트를 직접 소유 실행하는 허브 |
+| `intrinsic_calibrator` | neutral ROS image | immutable intrinsic run + debug PNG |
+| `extrinsic_calibrator` | selected image+cloud | immutable extrinsic run + debug PNG |
+| `stereo_calibrator` | ROS left+right sync | timestamped stereo YAML |
+| `debug.launch.py` → left/right `usb_cam_node_exe` + `projection_debugger` | camera image + external LiDAR sync + accepted artifacts | 좌·우 debug image topics |
 
 ## 2. 모듈 구조
 
@@ -155,16 +154,19 @@ accepted latest intrinsic
  → image picker → cloud picker
  → sample boundary gate
     (non-empty/equal count/exact image size/exact frames/time delta)
- → correspondences와 sample metadata를 한 번에 append
- → solvePnPRansac(distortion 포함)
+ → correspondences, sample metadata, 해당 샷 이미지를 session memory에 append
+ → 샘플 추가/undo 때 solvePnPRansac(distortion 포함) 자동 재계산
+ → live mean/p95/quality verdict
  → inlier solvePnPRefineLM
  → rotation/positive-depth/residual quality
- → immediate indexed residual overlay/table
+ → 샷별 indexed residual overlay/table + coverage/residual heatmap
  → accept | worst point delete+retry | candidate/rejected 보관
- → immutable run publish
+ → immutable run publish + residual/coverage debug PNG
 ```
 
 ROS capture는 선택 카메라와 cloud만 동기화하며, 실제 양쪽 header stamp와 delta를 sample metadata에 기록합니다.
+샷 이미지는 리뷰 동안만 메모리에 유지하고 run에는 저장하지 않습니다. resume한
+대응점은 solve에는 포함하지만 원본 이미지가 없음을 별도 리뷰 페이지로 표시합니다.
 
 Cloud picker는 reflectivity 우선, 없으면 intensity로 컬러링합니다. ROI와 N-frame accumulation은 picker 진입 전에 적용됩니다.
 
@@ -180,27 +182,38 @@ accepted latest extrinsic pointer
  → exact image size gate
  → deterministic point downsample
  → shared cv2.projectPoints(K,D) + depth/image bounds
- → depth color overlay publish
+ → aligned intensity(1-400) or cloud-frame Y color overlay publish
 ```
 
 stale intrinsic, legacy artifact, image scaling은 모두 명시적 override가 없으면 거부됩니다. override 사용 시 overlay에 경고를 표시합니다.
 
 ### 4.5 `calib_home`
 
-현재 `storage.status`는 accepted pointer와 manifest를 읽어 환경과 중립
-`camera` intrinsic row를 만들고 `intrinsic_bringup.launch.py`를 추천합니다.
-HMI는 `/dev/videoN` index-0 capture node와 checkerboard/ChArUco 선택만 노출하며,
-인트린직은 실차 left/right 역할을 아직 배정하지 않은 `camera` 이름으로 저장합니다.
-별도 메뉴에서 기존 left/right accepted intrinsic을 사용하는 camera–LiDAR
-익스트린직 작업도 시작할 수 있습니다.
+`storage.status`는 accepted pointer와 manifest를 읽어 좌/우 인트린직과
+익스트린직 상태를 판정합니다. HMI는 `/dev/videoN` index-0 capture node,
+checkerboard/ChArUco, 저장할 left/right 역할을 운영자에게 묻습니다. 인트린직
+영상은 항상 벤치 중립 `images.camera` 토픽에서 받고 결과만 선택한 left/right
+이름으로 저장합니다.
 
 - 실행 환경: Python runtime module
-- camera 카메라 인트린직: accepted run, RMS, 유효 촬영 수
+- left/right 카메라 인트린직: accepted run, RMS, 유효 촬영 수
+- left/right 카메라–LiDAR 익스트린직: quality와 현재 인트린직 연결 상태
+- 카메라 장치: capture 가능한 `/dev/videoN` index-0 node
+- 카메라 토픽: 설정된 left/right image topic의 ROS graph 관측 상태
+- LiDAR 토픽: 설정된 points topic의 ROS graph 존재 여부
 
 대시보드가 읽는 quality 함수는 저장 consumer와 같은 `storage`
-레이어를 사용합니다. 상태 추천은 중립 카메라 인트린직까지만 자동 판정하고,
-익스트린직은 사용자가 메뉴에서 카메라를 골라 실행합니다. stereo와 projection은
-직접 launch 경로에 남아 있습니다.
+레이어를 사용합니다. 파일 단계와 장치·토픽 행은 화면 진입, 메뉴 복귀, `R`에서
+다시 읽습니다. 입력 대기 중에는 대시보드를 다시 그리지 않아 프롬프트와 입력
+문자가 지워지지 않습니다. 익스트린직은 운영자가 left/right와 `/dev/videoN`을
+매번 선택합니다. accepted intrinsic과 LiDAR points topic을 확인하고, 선택 side의
+실제 publisher가 0개일 때만 허브 소유 카메라 process group을 시작합니다. 설정된
+image topic에 publisher가 생긴 뒤 `extrinsic_calibrator` console script를 직접
+실행하며, 도구 종료·실패·중단 시 해당 process group만 정리합니다. 인트린직도
+같은 소유 경계로 neutral camera와 `intrinsic_calibrator`를 직접 실행합니다.
+stereo는 콘솔 스크립트로 직접 실행합니다. `debug.launch.py`는
+좌·우 카메라 드라이버와 projection debugger를 함께 실행하며 LiDAR
+드라이버는 포함하지 않습니다.
 
 ## 5. Config 책임
 
@@ -212,8 +225,10 @@ HMI는 `/dev/videoN` index-0 capture node와 checkerboard/ChArUco 선택만 노�
 Checkerboard와 ChArUco 필수 키는 누락 시 실패합니다. checkerboard의
 `squares_x/y`는 사각형 수이고 detector pattern은 각각 1을 뺀 내부 코너
 수입니다. 기본 9×10 squares, 0.07 m 설정은 8×9 internal corners가 됩니다.
-runtime override가 필요한 값은 launch에서 빈 문자열일 때 전달하지 않고 config
-값을 유지합니다.
+runtime override가 없으면 콘솔 스크립트는 config 값을 유지합니다. 유일한
+`debug.launch.py`도 비어 있지 않은 config 경로만 좌·우 debugger에 전달합니다.
+카메라 드라이버는 같은 sensors config의 좌·우 topic, optical frame,
+image transport를 따르고 기본 장치는 `/dev/video2`, `/dev/video4`입니다.
 
 ## 6. 검증 경계와 남은 위험
 
@@ -231,7 +246,7 @@ runtime override가 필요한 값은 launch에서 빈 문자열일 때 전달하
 남은 위험:
 
 - 새 경로의 실차 전체 실행과 정식 TF 승격은 아직 검증되지 않았습니다.
-- `intrinsic_bringup`의 실제 장치 창/캡처/accepted 저장은 아직 실행 검증하지 않았습니다.
+- 허브의 직접 인트린직 장치 창/캡처/accepted 저장은 아직 전체 실행 검증하지 않았습니다.
 - stereo는 immutable publication, quality/latest gate, 대시보드 신선도 체인이 없습니다.
 - `extrinsic/cli.py`가 여전히 picker/UI orchestration을 크게 소유합니다.
 - pure-Python core와 ROS Humble package CI job은 분리돼 있으나 새 workflow의 원격 green 이력은 아직 확인하지 않았습니다.

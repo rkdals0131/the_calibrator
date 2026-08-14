@@ -1,5 +1,6 @@
 """Tests for all-or-nothing extrinsic session capture."""
 
+import numpy as np
 import pytest
 
 from the_calibrator.extrinsic.session import ExtrinsicSession
@@ -110,6 +111,28 @@ def test_session_preserves_sample_identity_and_group_undo():
     assert session.samples[1].correspondence_ids == (3,)
     assert session.undo_last_sample() == 1
     assert [item.id for item in session.correspondences] == [1, 2]
+
+
+def test_session_owns_each_shot_image_until_sample_removal():
+    """Shot images stay bound to their sample and leave with undo."""
+    session = _session()
+    image = np.full((2, 3, 3), 17, dtype=np.uint8)
+    session.append_sample(
+        image_points=[(1.0, 2.0)],
+        cloud_points=[(1.0, 2.0, 3.0)],
+        image_size=(1600, 1200),
+        image_frame='left_cam_optical_frame',
+        cloud_frame='os_lidar',
+        image_stamp_sec=10.0,
+        cloud_stamp_sec=10.0,
+        image=image,
+    )
+    image[:] = 99
+    np.testing.assert_array_equal(
+        session.sample_images[1], np.full((2, 3, 3), 17, dtype=np.uint8)
+    )
+    assert session.undo_last_sample() == 1
+    assert session.sample_images == {}
 
 
 def test_sample_ids_stay_unique_after_a_sample_is_emptied():

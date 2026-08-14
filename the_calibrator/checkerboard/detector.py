@@ -5,9 +5,9 @@ from __future__ import annotations
 import cv2
 import numpy as np
 
+from the_calibrator.calibration.image_quality import to_gray
 from the_calibrator.charuco.detector import CharucoDetection
 from the_calibrator.checkerboard.board import CheckerboardBoard
-from the_calibrator.calibration.image_quality import to_gray
 
 
 class CheckerboardDetector:

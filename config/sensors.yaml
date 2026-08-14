@@ -24,6 +24,7 @@ images:
   left:
     raw_topic: /perception/camera/left/source/image_raw
     compressed_topic: /perception/camera/left/source/image_raw/compressed
+    camera_info_topic: /perception/camera/left/source/camera_info
     optical_frame: left_cam_optical_frame
     qos:
       reliability: best_effort
@@ -34,6 +35,7 @@ images:
   right:
     raw_topic: /perception/camera/right/source/image_raw
     compressed_topic: /perception/camera/right/source/image_raw/compressed
+    camera_info_topic: /perception/camera/right/source/camera_info
     optical_frame: right_cam_optical_frame
     qos:
       reliability: best_effort

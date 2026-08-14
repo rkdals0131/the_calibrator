@@ -1,93 +1,119 @@
-"""Launch the camera-LiDAR projection debug image publisher."""
+"""Run both cameras and publish camera-LiDAR projection debug images."""
 
+from pathlib import Path
+
+from ament_index_python.packages import get_package_share_directory
 from launch import LaunchDescription
 from launch.actions import DeclareLaunchArgument, OpaqueFunction
 from launch.substitutions import LaunchConfiguration
 from launch_ros.actions import Node
+from launch_ros.parameter_descriptions import ParameterValue
+
+from the_calibrator.config.loader import load_config_set
 
 
-def _launch_value(context, name: str) -> str:
+def _value(context, name: str) -> str:
     return LaunchConfiguration(name).perform(context)
 
 
-def _append_optional(context, arguments: list[str], launch_name: str,
-                     cli_name: str) -> None:
-    value = _launch_value(context, launch_name)
-    if value:
-        arguments.extend([cli_name, value])
+def _runtime_nodes(context):
+    common_arguments = [
+        '--publish-hz', _value(context, 'publish_hz'),
+        '--color-transformer', _value(context, 'color_transformer'),
+        '--y-min-value', _value(context, 'y_min_value'),
+        '--y-max-value', _value(context, 'y_max_value'),
+    ]
+    for launch_name, cli_name in (
+        ('sensors_config', '--sensors-config'),
+        ('calibration_config', '--calibration-config'),
+        ('calib_dir', '--calib-dir'),
+    ):
+        value = _value(context, launch_name)
+        if value:
+            common_arguments.extend([cli_name, value])
 
+    configs = load_config_set(
+        sensors_path=_value(context, 'sensors_config') or None,
+        calibration_path=_value(context, 'calibration_config') or None,
+        calib_dir=_value(context, 'calib_dir') or None,
+    )
+    images = configs.sensors.get('images', {})
+    transport = str(images.get('image_transport', 'raw'))
+    usb_cam_config = Path(get_package_share_directory('usb_cam')) / 'config'
 
-def _append_flag(context, arguments: list[str], launch_name: str,
-                 cli_name: str) -> None:
-    if _launch_value(context, launch_name).lower() in {'1', 'true', 'yes'}:
-        arguments.append(cli_name)
+    camera_nodes = []
+    for camera, device_argument, params_file in (
+        ('left', 'left_device', 'params_left.yaml'),
+        ('right', 'right_device', 'params_right.yaml'),
+    ):
+        camera_config = images.get(camera, {})
+        base_topic = f'/perception/camera/{camera}/source'
+        parameters = {
+            'video_device': ParameterValue(
+                _value(context, device_argument), value_type=str
+            ),
+            'camera_name': f'{camera}_source_camera',
+            'frame_id': str(
+                camera_config.get(
+                    'optical_frame', f'{camera}_cam_optical_frame'
+                )
+            ),
+        }
+        if transport == 'raw':
+            parameters['pixel_format'] = 'mjpeg2rgb'
+        camera_nodes.append(Node(
+            package='usb_cam',
+            executable='usb_cam_node_exe',
+            name=f'{camera}_source_camera',
+            output='screen',
+            parameters=[usb_cam_config / params_file, parameters],
+            remappings=[
+                (
+                    'image_raw',
+                    str(camera_config.get('raw_topic', f'{base_topic}/image_raw')),
+                ),
+                (
+                    'image_raw/compressed',
+                    str(camera_config.get(
+                        'compressed_topic', f'{base_topic}/image_raw/compressed'
+                    )),
+                ),
+                (
+                    'camera_info',
+                    str(camera_config.get(
+                        'camera_info_topic', f'{base_topic}/camera_info'
+                    )),
+                ),
+            ],
+        ))
 
-
-def _debug_node(context):
-    selected_camera = _launch_value(context, 'camera')
-    cameras = ('left', 'right') if selected_camera == 'both' else (selected_camera,)
-    nodes = []
-    for camera in cameras:
-        arguments = [
-            '--camera', camera,
-            '--max-points', _launch_value(context, 'max_points'),
-            '--publish-hz', _launch_value(context, 'publish_hz'),
-            '--point-radius', _launch_value(context, 'point_radius'),
-        ]
-        _append_optional(context, arguments, 'sensors_config', '--sensors-config')
-        _append_optional(context, arguments, 'calib_dir', '--calib-dir')
-        _append_optional(context, arguments, 'calibration_config',
-                         '--calibration-config')
-        if selected_camera != 'both':
-            _append_optional(context, arguments, 'intrinsic', '--intrinsic')
-            _append_optional(context, arguments, 'extrinsic', '--extrinsic')
-            _append_optional(context, arguments, 'output_topic', '--output-topic')
-        _append_optional(context, arguments, 'min_depth_m', '--min-depth-m')
-        _append_optional(context, arguments, 'color_max_depth_m',
-                         '--color-max-depth-m')
-        _append_optional(context, arguments, 'queue_size', '--queue-size')
-        _append_optional(context, arguments, 'slop_sec', '--slop-sec')
-        _append_flag(context, arguments, 'allow_legacy_artifacts',
-                     '--allow-legacy-artifacts')
-        _append_flag(context, arguments, 'allow_stale_intrinsic',
-                     '--allow-stale-intrinsic')
-        _append_flag(context, arguments, 'allow_image_scaling',
-                     '--allow-image-scaling')
-        nodes.append(
-            Node(
-                package='the_calibrator',
-                executable='projection_debugger',
-                name=f'the_calibrator_projection_debug_{camera}',
-                output='screen',
-                arguments=arguments,
-            )
+    debug_nodes = [
+        Node(
+            package='the_calibrator',
+            executable='projection_debugger',
+            name=f'the_calibrator_projection_debug_{camera}',
+            output='screen',
+            arguments=['--camera', camera, *common_arguments],
         )
-    return nodes
+        for camera in ('left', 'right')
+    ]
+    return [*camera_nodes, *debug_nodes]
 
 
 def generate_launch_description():
-    """Create the ROS 2 launch description."""
+    """Launch both cameras and projection publishers; LiDAR stays external."""
     return LaunchDescription([
+        DeclareLaunchArgument('left_device', default_value='/dev/video2'),
+        DeclareLaunchArgument('right_device', default_value='/dev/video4'),
+        DeclareLaunchArgument('publish_hz', default_value='0'),
         DeclareLaunchArgument(
-            'camera',
-            default_value='both',
-            choices=['left', 'right', 'both'],
+            'color_transformer', default_value='Y',
+            choices=['intensity', 'Y'],
         ),
+        DeclareLaunchArgument('y_min_value', default_value='-1.85'),
+        DeclareLaunchArgument('y_max_value', default_value='7.3'),
         DeclareLaunchArgument('sensors_config', default_value=''),
         DeclareLaunchArgument('calibration_config', default_value=''),
         DeclareLaunchArgument('calib_dir', default_value=''),
-        DeclareLaunchArgument('intrinsic', default_value=''),
-        DeclareLaunchArgument('extrinsic', default_value=''),
-        DeclareLaunchArgument('output_topic', default_value=''),
-        DeclareLaunchArgument('min_depth_m', default_value=''),
-        DeclareLaunchArgument('color_max_depth_m', default_value=''),
-        DeclareLaunchArgument('max_points', default_value='30000'),
-        DeclareLaunchArgument('publish_hz', default_value='3.0'),
-        DeclareLaunchArgument('point_radius', default_value='2'),
-        DeclareLaunchArgument('queue_size', default_value=''),
-        DeclareLaunchArgument('slop_sec', default_value=''),
-        DeclareLaunchArgument('allow_legacy_artifacts', default_value='false'),
-        DeclareLaunchArgument('allow_stale_intrinsic', default_value='false'),
-        DeclareLaunchArgument('allow_image_scaling', default_value='false'),
-        OpaqueFunction(function=_debug_node),
+        OpaqueFunction(function=_runtime_nodes),
     ])

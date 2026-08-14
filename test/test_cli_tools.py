@@ -1,5 +1,6 @@
 """Tests for separated command-line calibration tools."""
 
+import io
 from types import SimpleNamespace
 
 import numpy as np
@@ -103,6 +104,53 @@ def test_extrinsic_solve_publishes_accepted_immutable_run(tmp_path):
     assert read_yaml(candidate)['status'] == 'candidate'
 
 
+def test_extrinsic_review_pages_keep_points_on_their_capture_image():
+    """Each review shot draws only its own correspondences; resume gets no overlay."""
+    camera = CameraModel.from_values(100, 100, 50.0, 50.0, 50.0, 50.0)
+    session = ExtrinsicSession(
+        'left', (100, 100), 'os_lidar', 'left_cam_optical_frame', 0.05
+    )
+    for stamp, uv, xyz in (
+        (1.0, (20.0, 20.0), (-0.6, -0.6, 1.0)),
+        (2.0, (80.0, 80.0), (0.6, 0.6, 1.0)),
+    ):
+        session.append_sample(
+            image_points=[uv],
+            cloud_points=[xyz],
+            image_size=(100, 100),
+            image_frame='left_cam_optical_frame',
+            cloud_frame='os_lidar',
+            image_stamp_sec=stamp,
+            cloud_stamp_sec=stamp,
+            image=np.zeros((100, 100, 3), dtype=np.uint8),
+        )
+    solution = SimpleNamespace(
+        transform=Transform.identity(),
+        errors_px=np.array([1.0, 2.0]),
+    )
+    pages = extrinsic_calibrator._review_pages(
+        camera, session, SimpleNamespace(solution=solution)
+    )
+    assert [label for label, _page in pages] == [
+        'shot 1 (1 points)',
+        'shot 2 (1 points)',
+        'coverage/residual heatmap',
+    ]
+    assert np.count_nonzero(pages[0][1][20, 20])
+    assert not np.count_nonzero(pages[0][1][80, 80])
+    assert np.count_nonzero(pages[1][1][80, 80])
+    assert not np.count_nonzero(pages[1][1][20, 20])
+
+    resumed = ExtrinsicSession(
+        'left', (100, 100), 'os_lidar', 'left_cam_optical_frame', 0.05,
+        correspondences=list(session.correspondences),
+    )
+    resumed_pages = extrinsic_calibrator._review_pages(
+        camera, resumed, SimpleNamespace(solution=solution)
+    )
+    assert resumed_pages[0][0] == 'resumed points (no source image)'
+
+
 def test_tool_modules_import():
     """All console script modules import without executing their workflows."""
     modules = [
@@ -131,11 +179,152 @@ def test_intrinsic_save_key_debounce(monkeypatch):
 def test_intrinsic_cli_has_only_ros_image_input():
     """Intrinsic no longer exposes direct camera source or setting overrides."""
     args = intrinsic_calibrator._parse_args([])
-    assert args.camera == 'camera'
+    assert args.camera == 'left'
     assert args.target == 'checkerboard'
     for name in ('source', 'device', 'width', 'height', 'fps', 'fourcc',
                  'exposure', 'gain'):
         assert not hasattr(args, name)
+
+
+def test_intrinsic_uses_neutral_topic_key_for_right_storage(monkeypatch):
+    """The selected side names the artifact, not the bench capture topic."""
+    seen = []
+
+    def fail_after_recording(_sensors, topic_key):
+        seen.append(topic_key)
+        raise RuntimeError('stop after source selection')
+
+    monkeypatch.setattr(intrinsic_calibrator.rclpy, 'init', lambda args=None: None)
+    monkeypatch.setattr(intrinsic_calibrator.rclpy, 'ok', lambda: False)
+    monkeypatch.setattr(intrinsic_calibrator.cv2, 'destroyAllWindows', lambda: None)
+    monkeypatch.setattr(
+        intrinsic_calibrator, 'IntrinsicImageNode', fail_after_recording
+    )
+    args = intrinsic_calibrator._parse_args(['--camera', 'right'])
+    configs = SimpleNamespace(sensors={})
+
+    with pytest.raises(RuntimeError, match='stop after source selection'):
+        intrinsic_calibrator._run_ros(args, configs, None, None, None)
+
+    assert args.camera == 'right'
+    assert seen == ['camera']
+
+
+def test_intrinsic_save_publishes_selected_side(monkeypatch, tmp_path):
+    """The selected side stores only views retained by the final solve."""
+    camera = CameraModel.from_values(
+        800, 600, 500.0, 500.0, 400.0, 300.0
+    )
+    result = IntrinsicResult(
+        camera=camera,
+        rms_px=0.1,
+        valid_image_count=1,
+        image_size=(800, 600),
+        quality_label='GOOD',
+        per_view_errors_px=(2.0, 0.1),
+        removed_capture_indices=(0,),
+    )
+    physical = SimpleNamespace(as_yaml=lambda: {'valid': True})
+    candidate = SimpleNamespace(
+        name='k3_fixed',
+        result=result,
+        physical=physical,
+        as_yaml=lambda: {'name': 'k3_fixed'},
+    )
+    selection = SimpleNamespace(
+        selected=candidate,
+        candidates=(candidate,),
+        accepted=True,
+        reason='test selection',
+        as_yaml=lambda: {'selected_model': 'k3_fixed'},
+    )
+    captured = {}
+
+    monkeypatch.setattr(
+        intrinsic_calibrator,
+        'calibrate_intrinsic_candidates',
+        lambda *_args, **_kwargs: selection,
+    )
+    monkeypatch.setattr(
+        intrinsic_calibrator,
+        'camera_info_yaml',
+        lambda _result, name: {
+            'camera_name': name,
+            'calibration_rms_px': 0.1,
+            'valid_image_count': 1,
+        },
+    )
+    monkeypatch.setattr(
+        intrinsic_calibrator,
+        'corner_coverage_heatmap',
+        lambda *_args: {'counts': [[1]]},
+    )
+    monkeypatch.setattr(
+        intrinsic_calibrator, 'reprojection_stats', lambda _values: None
+    )
+    monkeypatch.setattr(
+        intrinsic_calibrator, 'intrinsic_std_summary', lambda *_args: {}
+    )
+    monkeypatch.setattr(
+        intrinsic_calibrator, 'intrinsic_debug_artifacts', lambda *_args, **_kwargs: {}
+    )
+    monkeypatch.setattr(
+        intrinsic_calibrator,
+        '_coverage_snapshot',
+        lambda *_args: (
+            {'counts': [[1]]},
+            SimpleNamespace(ready=True, sector_coverage=None),
+        ),
+    )
+
+    def publish(root, **kwargs):
+        captured.update({'root': root, **kwargs})
+        return SimpleNamespace(directory=tmp_path / 'runs' / 'right-run')
+
+    monkeypatch.setattr(intrinsic_calibrator, 'publish_intrinsic_run', publish)
+    args = intrinsic_calibrator._parse_args(['--camera', 'right'])
+    session = intrinsic_calibrator.CaptureSession(
+        corners=[
+            np.zeros((4, 1, 2), dtype=np.float32),
+            np.ones((4, 1, 2), dtype=np.float32),
+        ],
+        ids=[
+            np.arange(4, dtype=np.int32).reshape(-1, 1),
+            np.arange(4, dtype=np.int32).reshape(-1, 1),
+        ],
+        frames=[
+            np.zeros((20, 20, 3), dtype=np.uint8),
+            np.ones((20, 20, 3), dtype=np.uint8),
+        ],
+        source_capture_indices=[55, 56],
+        image_size=(800, 600),
+    )
+    calibration = {
+        'intrinsic': {
+            'min_captures': 1,
+            'quality_labels': {'usable_rms_px': 1.0},
+            'save_capture_frames': True,
+        },
+        'checkerboard': {'squares_x': 9, 'squares_y': 10},
+    }
+
+    path, _result = intrinsic_calibrator._save(
+        args,
+        {'storage': {'root_dir': str(tmp_path)}},
+        calibration,
+        object(),
+        session,
+    )
+
+    assert captured['camera'] == 'right'
+    assert captured['intrinsic_data']['camera_name'] == 'right_camera'
+    assert captured['intrinsic_data']['outlier_removed_capture_indices'] == [55]
+    assert captured['intrinsic_data']['captured_frame_count'] == 1
+    with np.load(io.BytesIO(captured['extra_artifacts']['observations.npz'])) as obs:
+        np.testing.assert_array_equal(obs['source_capture_indices'], [56])
+    assert 'captures/001.png' in captured['extra_artifacts']
+    assert 'captures/002.png' not in captured['extra_artifacts']
+    assert path.name == 'intrinsic.yaml'
 
 
 def test_intrinsic_capture_detects_only_the_selected_full_frame(monkeypatch):
