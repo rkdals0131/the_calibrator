@@ -118,16 +118,22 @@ def _extrinsic_status(
             f'{camera} 카메라-LiDAR 익스트린직', STALE, str(exc)
         )
     quality = run.manifest.get('quality', {})
-    thresholds = calibration.get('extrinsic', {}).get('quality', {})
-    mean = float(quality.get('mean_error_px', float('inf')))
-    p95 = float(quality.get('p95_error_px', float('inf')))
-    max_mean = float(thresholds.get('max_mean_error_px', 5.0))
-    max_p95 = float(thresholds.get('max_p95_error_px', 8.0))
     reasons = []
-    if mean > max_mean:
-        reasons.append(f'mean {mean:.2f}px > {max_mean:.2f}px')
-    if p95 > max_p95:
-        reasons.append(f'p95 {p95:.2f}px > {max_p95:.2f}px')
+    metric = str(quality.get('metric', 'reprojection_error_px'))
+    if metric == 'normalized_information_distance':
+        bag_count = int(quality.get('bag_count', 0))
+        quality_detail = f'targetless NID / {bag_count}개 bag'
+    else:
+        thresholds = calibration.get('extrinsic', {}).get('quality', {})
+        mean = float(quality.get('mean_error_px', float('inf')))
+        p95 = float(quality.get('p95_error_px', float('inf')))
+        max_mean = float(thresholds.get('max_mean_error_px', 5.0))
+        max_p95 = float(thresholds.get('max_p95_error_px', 8.0))
+        if mean > max_mean:
+            reasons.append(f'mean {mean:.2f}px > {max_mean:.2f}px')
+        if p95 > max_p95:
+            reasons.append(f'p95 {p95:.2f}px > {max_p95:.2f}px')
+        quality_detail = f'mean {mean:.2f}px, p95 {p95:.2f}px'
     try:
         fresh = intrinsic_is_current(
             root, camera, str(run.manifest.get('intrinsic_sha256', ''))
@@ -137,7 +143,7 @@ def _extrinsic_status(
     if not fresh:
         reasons.append('연결된 인트린직이 현재 승인 결과와 다름')
     state = STALE if reasons else OK
-    detail = '; '.join(reasons) if reasons else f'mean {mean:.2f}px, p95 {p95:.2f}px'
+    detail = '; '.join(reasons) if reasons else quality_detail
     return StageStatus(f'{camera} 카메라-LiDAR 익스트린직', state, detail)
 
 

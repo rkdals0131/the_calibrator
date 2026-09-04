@@ -8,6 +8,8 @@ from types import SimpleNamespace
 from rich.console import Console
 
 from the_calibrator.storage.artifacts import (
+    bound_artifact,
+    publish_extrinsic_run,
     publish_intrinsic_run,
 )
 from the_calibrator.storage.status import (
@@ -112,6 +114,55 @@ def test_accepted_left_intrinsic_advances_to_right_intrinsic(
     assert intrinsic.detail == 'RMS 0.300px / 유효 촬영 20장'
     assert report.next_message.startswith('right 카메라 인트린직을 측정')
     assert report.next_command.endswith('--camera right')
+
+
+def test_targetless_nid_extrinsic_does_not_invent_pixel_error(tmp_path):
+    """Accepted targetless runs report their native metric and stay current."""
+    intrinsic = publish_intrinsic_run(
+        tmp_path,
+        camera='left',
+        intrinsic_data=_intrinsic(0.3),
+        status='accepted',
+    )
+    intrinsic_path = bound_artifact(
+        intrinsic, 'intrinsic_artifact', 'intrinsic_sha256'
+    )
+    publish_extrinsic_run(
+        tmp_path,
+        camera='left',
+        intrinsic_path=intrinsic_path,
+        correspondences_data={
+            'applicable': False,
+            'reason': 'targetless NID registration',
+        },
+        extrinsic_data={
+            'source_frame': 'os_lidar',
+            'target_frame': 'left_cam_optical_frame',
+            'image_size': [800, 600],
+            'correspondence_count': 0,
+            'T_camera_optical_from_lidar': [
+                [1.0, 0.0, 0.0, 0.0],
+                [0.0, 1.0, 0.0, 0.0],
+                [0.0, 0.0, 1.0, 0.0],
+                [0.0, 0.0, 0.0, 1.0],
+            ],
+            'quality': {
+                'metric': 'normalized_information_distance',
+                'bag_count': 5,
+            },
+        },
+        status='accepted',
+    )
+    sensors, calibration = _configs(tmp_path)
+
+    report = scan_pipeline(sensors, calibration, check_topics=False)
+    extrinsic = next(
+        stage for stage in report.stages
+        if stage.name == 'left 카메라-LiDAR 익스트린직'
+    )
+
+    assert extrinsic.state == OK
+    assert extrinsic.detail == 'targetless NID / 5개 bag'
 
 
 def test_required_topics_come_from_sensor_config():

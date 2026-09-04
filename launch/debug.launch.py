@@ -10,6 +10,8 @@ from launch_ros.actions import Node
 from launch_ros.parameter_descriptions import ParameterValue
 
 from the_calibrator.config.loader import load_config_set
+from the_calibrator.storage.artifacts import bound_artifact, load_latest_run
+from the_calibrator.storage.calibration_paths import calibration_root
 
 
 def _value(context, name: str) -> str:
@@ -40,6 +42,7 @@ def _runtime_nodes(context):
     images = configs.sensors.get('images', {})
     transport = str(images.get('image_transport', 'raw'))
     usb_cam_config = Path(get_package_share_directory('usb_cam')) / 'config'
+    calib_root = calibration_root(configs.sensors)
 
     camera_nodes = []
     for camera, device_argument, params_file in (
@@ -48,11 +51,18 @@ def _runtime_nodes(context):
     ):
         camera_config = images.get(camera, {})
         base_topic = f'/perception/camera/{camera}/source'
+        intrinsic_run = load_latest_run(calib_root, camera, 'intrinsic')
+        intrinsic_path = bound_artifact(
+            intrinsic_run, 'intrinsic_artifact', 'intrinsic_sha256'
+        ).resolve()
         parameters = {
             'video_device': ParameterValue(
                 _value(context, device_argument), value_type=str
             ),
             'camera_name': f'{camera}_source_camera',
+            'camera_info_url': ParameterValue(
+                intrinsic_path.as_uri(), value_type=str
+            ),
             'frame_id': str(
                 camera_config.get(
                     'optical_frame', f'{camera}_cam_optical_frame'
